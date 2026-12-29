@@ -105,9 +105,23 @@ wt-host register --worktree feat-old \
   -- pnpm dev
 ```
 
-## Agent Integration (MCP Server + Skill + Node SDK)
+## Agent Integration (1-Daemon Shared MCP + Skill + Node SDK)
 
-- **Built-in MCP server (`wt-host mcp`):** Zero-dependency JSON-RPC 2.0 server over stdio exposing 10 tools (`wt_status`, `wt_worktree_info`, `wt_register`, `wt_remove`, `wt_wake`, `wt_sleep`, `wt_logs`, `wt_cookie_group`, `wt_cookie_link`, `wt_cookie_isolate`):
+- **Shared Streamable HTTP MCP (`http://127.0.0.1:47300/mcp`, recommended — 1 daemon for 50 agents!):**
+  Every agent connects directly to the single `wt-host daemon` process (zero per-agent MCP subprocesses, zero internal HTTP hop, JSON-RPC batch support, 10 native tools: `wt_status`, `wt_worktree_info`, `wt_register`, `wt_remove`, `wt_wake`, `wt_sleep`, `wt_logs`, `wt_cookie_group`, `wt_cookie_link`, `wt_cookie_isolate`):
+
+```json
+{
+  "mcpServers": {
+    "wt-host": {
+      "type": "http",
+      "url": "http://127.0.0.1:47300/mcp"
+    }
+  }
+}
+```
+
+  For stdio-only clients, `wt-host mcp` forwards tool calls over a single persistent keep-alive socket to the shared daemon:
 
 ```json
 {

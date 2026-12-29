@@ -1038,9 +1038,18 @@ impl DaemonState {
     }
 
     pub async fn snapshot_entry(&self, entry: &WorktreeEntry) -> WorktreeSnapshot {
+        let graph = self.cookie_graph.read().await;
+        self.snapshot_entry_with_graph(entry, &graph)
+    }
+
+    pub fn snapshot_entry_with_graph(
+        &self,
+        entry: &WorktreeEntry,
+        graph: &CookieGraph,
+    ) -> WorktreeSnapshot {
         let status = entry.status_fast();
         let pid_val = entry.pid.load(Ordering::Relaxed);
-        let cookie_peers = self.cookie_graph.read().await.peers_for(&entry.name);
+        let cookie_peers = graph.peers_for(&entry.name);
         WorktreeSnapshot {
             name: entry.name.clone(),
             repo: entry.repo.clone(),
@@ -1066,11 +1075,15 @@ impl DaemonState {
     pub async fn status_snapshot(&self) -> StatusResponse {
         let entries: Vec<Arc<WorktreeEntry>> =
             self.worktrees.read().await.values().cloned().collect();
-        let mut worktrees = Vec::with_capacity(entries.len());
-        for e in entries {
-            worktrees.push(self.snapshot_entry(&e).await);
-        }
-        let cookies = self.cookie_graph.read().await.snapshot();
+        // Acquire cookie_graph read lock ONCE for all W worktrees instead of W+1 times!
+        let (worktrees, cookies) = {
+            let graph = self.cookie_graph.read().await;
+            let mut list = Vec::with_capacity(entries.len());
+            for e in &entries {
+                list.push(self.snapshot_entry_with_graph(e, &graph));
+            }
+            (list, graph.snapshot())
+        };
         let pending_oauth = self.oauth_router.lock().await.summaries();
         StatusResponse {
             repo: self.repo.clone(),

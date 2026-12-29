@@ -17,9 +17,9 @@ When launched via `wt-host run` or `wt-host register`, check these env vars firs
 - `WT_HOST_CONTROL_URL`: Local HTTP control API (default `http://127.0.0.1:47300`)
 - `WT_HOST_VIRTUAL_PORT` / `WT_HOST_REAL_PORT`: Virtual port (`3000`) vs actual bound loopback port (`41001`)
 
-## MCP Server (Preferred for Agents)
+## MCP Server (Preferred for Agents — 1 Shared Daemon for 50 Agents)
 
-If the `wt-host` MCP server (`wt-host mcp`) is connected, call its native tools directly instead of shelling out:
+Connect to the single shared daemon at `http://127.0.0.1:47300/mcp` (Streamable HTTP MCP — zero per-agent subprocesses; stdio fallback: `wt-host mcp`) and call its native tools directly:
 
 - `wt_status` / `wt_worktree_info`: inspect live URLs, port maps, cookie peers, and discovered `wt-host.toml`
 - `wt_register` / `wt_remove` / `wt_wake` / `wt_sleep` / `wt_logs`: manage lazy dev servers and inspect stdout/stderr

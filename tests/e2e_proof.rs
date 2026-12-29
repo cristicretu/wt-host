@@ -1399,7 +1399,52 @@ async fn proof_gate_8_mcp_server_config_discovery_and_doctor() {
         serde_json::json!([42069, 4000])
     );
 
-    // 3. Verify `wt-host doctor --json` against live daemon
+    // 3. Verify Shared Streamable HTTP MCP (`POST /mcp`, batch JSON-RPC, notification 202, DELETE 204)
+    // directly on the single shared daemon (0 extra processes for 50 agents!)
+    let mcp_http_url = format!("{ctrl_url}/mcp");
+    let http_init = h
+        .client
+        .post(&mcp_http_url)
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {} }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_init.status(), 200);
+    assert_eq!(
+        http_init.headers().get("mcp-session-id").unwrap().to_str().unwrap(),
+        "wt-host-daemon"
+    );
+    let http_init_json: serde_json::Value = http_init.json().await.unwrap();
+    assert_eq!(http_init_json["result"]["serverInfo"]["name"], "wt-host");
+
+    // Batch JSON-RPC request over Streamable HTTP MCP
+    let batch_resp = h
+        .client
+        .post(&mcp_http_url)
+        .json(&serde_json::json!([
+            { "jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": {} },
+            { "jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": { "name": "wt_status", "arguments": {} } }
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(batch_resp.status(), 200);
+    let batch_json: serde_json::Value = batch_resp.json().await.unwrap();
+    assert_eq!(batch_json.as_array().unwrap().len(), 2);
+    assert_eq!(batch_json[0]["result"]["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(batch_json[1]["result"]["isError"], false);
+
+    // Notification returns 202 Accepted
+    let notif = h
+        .client
+        .post(&mcp_http_url)
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(notif.status(), 202);
+
+    // 4. Verify `wt-host doctor --json` against live daemon
     let doc_out = tokio::process::Command::new(bin)
         .args(["--control", &ctrl_url, "doctor", "--json"])
         .output()

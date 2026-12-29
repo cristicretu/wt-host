@@ -90,8 +90,16 @@ pub fn run_setup(opts: SetupOptions) -> Result<SetupReport, String> {
         installed_skills = install_agent_skills()?;
     }
 
+    // Recommend the single shared daemon Streamable HTTP MCP endpoint first (1 process for 50 agents!),
+    // with stdio `wt-host mcp` available as a fallback for stdio-only clients.
     let mcp_config_snippet = serde_json::json!({
         "mcpServers": {
+            "wt-host": {
+                "type": "http",
+                "url": format!("http://127.0.0.1:{}/mcp", opts.control_port)
+            }
+        },
+        "stdioFallback": {
             "wt-host": {
                 "command": exe.display().to_string(),
                 "args": ["mcp"]

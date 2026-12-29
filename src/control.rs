@@ -1,12 +1,13 @@
 use crate::cookie_graph::CookieFilter;
+use crate::mcp::handle_mcp_in_process;
 use crate::state::{DaemonState, RegisterWorktreeRequest};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
+use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto;
+use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -69,7 +70,9 @@ pub async fn serve_control_api(state: Arc<DaemonState>, listener: TcpListener) -
                 let state = Arc::clone(&state);
                 async move { Ok::<_, Infallible>(handle_control(state, req).await) }
             });
-            let _ = auto::Builder::new(TokioExecutor::new())
+            let _ = http1::Builder::new()
+                .keep_alive(true)
+                .pipeline_flush(true)
                 .serve_connection(io, svc)
                 .await;
         });
@@ -85,6 +88,38 @@ async fn handle_control(state: Arc<DaemonState>, req: Request<Incoming>) -> Resp
     let path = req.uri().path().to_string();
 
     match (method, path.as_str()) {
+        // Shared Streamable HTTP MCP endpoint: ONE daemon serves ALL 50 AI agents with zero extra processes!
+        (Method::POST, "/mcp") => {
+            let body = match req.into_body().collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(e) => return json_err(StatusCode::BAD_REQUEST, &format!("read error: {e}")),
+            };
+            match handle_mcp_in_process(&state, &body).await {
+                Some(resp_bytes) => Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .header("mcp-session-id", "wt-host-daemon")
+                    .body(Full::new(resp_bytes))
+                    .unwrap(),
+                None => Response::builder()
+                    .status(StatusCode::ACCEPTED)
+                    .header("mcp-session-id", "wt-host-daemon")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            }
+        }
+        (Method::DELETE, "/mcp") => Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+        (Method::GET, "/mcp") => Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .header("allow", "POST, DELETE")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(
+                br#"{"error":"use POST /mcp for Streamable HTTP MCP requests"}"#,
+            )))
+            .unwrap(),
         (Method::GET, "/api/health") => json_ok(&serde_json::json!({ "ok": true })),
         (Method::GET, "/api/status") => {
             let snap = state.status_snapshot().await;

@@ -344,7 +344,11 @@ impl CookieGraph {
     }
 
     /// Returns all peers that receive cookies from `worktree` (for agent introspection).
+    #[inline]
     pub fn peers_for(&self, worktree: &str) -> Vec<String> {
+        if self.groups.is_empty() && self.links.is_empty() {
+            return Vec::new();
+        }
         let mut peers = BTreeSet::new();
         // Direct group peers
         for g in self.groups.values() {
