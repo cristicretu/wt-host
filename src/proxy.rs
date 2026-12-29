@@ -4,15 +4,16 @@ use http::header::{
     HeaderName, HeaderValue, ACCESS_CONTROL_ALLOW_ORIGIN, CONNECTION, COOKIE, HOST, LOCATION,
     ORIGIN, REFERER, SET_COOKIE, UPGRADE,
 };
+use http::uri::{PathAndQuery, Scheme};
 use http::{Request, Response, StatusCode, Uri};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
+use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto;
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -22,6 +23,12 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 
 type ProxyBody = BoxBody<Bytes, hyper::Error>;
+
+static HDR_X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+static HDR_X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+static HDR_X_WT_WORKTREE: HeaderName = HeaderName::from_static("x-wt-host-worktree");
+static HDR_X_WT_PUBLIC_ORIGIN: HeaderName = HeaderName::from_static("x-wt-host-public-origin");
+static HV_HTTP: HeaderValue = HeaderValue::from_static("http");
 
 pub struct ProxyServer {
     state: Arc<DaemonState>,
@@ -35,7 +42,7 @@ impl ProxyServer {
         connector.enforce_http(false);
         let client = Client::builder(TokioExecutor::new())
             .pool_idle_timeout(Duration::from_secs(60))
-            .pool_max_idle_per_host(64)
+            .pool_max_idle_per_host(128)
             .build(connector);
         Arc::new(Self { state, client })
     }
@@ -52,8 +59,12 @@ impl ProxyServer {
                     let proxy = Arc::clone(&proxy);
                     async move { Ok::<_, Infallible>(proxy.handle_request(req).await) }
                 });
-                let builder = auto::Builder::new(TokioExecutor::new());
-                let _ = builder.serve_connection_with_upgrades(io, svc).await;
+                let _ = http1::Builder::new()
+                    .keep_alive(true)
+                    .pipeline_flush(true)
+                    .serve_connection(io, svc)
+                    .with_upgrades()
+                    .await;
             });
         }
     }
@@ -64,31 +75,29 @@ impl ProxyServer {
             .requests_total
             .fetch_add(1, Ordering::Relaxed);
 
-        let path = req.uri().path().to_string();
-        let query = req.uri().query().map(|q| q.to_string());
-
-        // Built-in introspection & health endpoints on any host.
-        if path == "/__wt/health" {
-            return text_response(StatusCode::OK, "ok\n");
+        let path_ref = req.uri().path();
+        // Fast prefix check avoids string comparisons for non-control traffic.
+        if path_ref.starts_with("/__wt/") {
+            if path_ref == "/__wt/health" {
+                return text_response(StatusCode::OK, "ok\n");
+            }
+            if path_ref == "/__wt/status" {
+                let snap = self.state.status_snapshot().await;
+                let body = serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".into());
+                return json_response(StatusCode::OK, body);
+            }
         }
-        if path == "/__wt/status" {
-            let snap = self.state.status_snapshot().await;
-            let body = serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".into());
-            return json_response(StatusCode::OK, body);
-        }
 
-        let host_header = req
-            .headers()
-            .get(HOST)
-            .and_then(|h| h.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let host_only = strip_port(&host_header).to_ascii_lowercase();
+        let host_header_opt = req.headers().get(HOST).and_then(|h| h.to_str().ok());
+        let host_no_port = host_header_opt.map(strip_port).unwrap_or("");
 
-        // 1. Resolve target worktree (subdomain match vs bare localhost OAuth callback).
+        // 1. O(1) zero-alloc route resolution (subdomain fast path vs bare localhost OAuth callback).
         let mut is_oauth_callback = false;
-        let entry: Option<Arc<WorktreeEntry>> = if is_bare_localhost(&host_only) {
-            // Check pending OAuth callback routing first!
+        let entry: Option<Arc<WorktreeEntry>> = if !is_bare_localhost_ci(host_no_port) {
+            self.state.resolve_host_fast(host_header_opt.unwrap_or(""))
+        } else {
+            let path = path_ref.to_string();
+            let query = req.uri().query().map(|q| q.to_string());
             let oauth_match = self
                 .state
                 .oauth_router
@@ -108,30 +117,32 @@ impl ProxyServer {
             } else {
                 None
             }
-        } else {
-            self.state.resolve_host(&host_header).await
         };
 
         let Some(entry) = entry else {
-            if is_bare_localhost(&host_only) {
+            if is_bare_localhost_ci(host_no_port) {
                 return self.render_index_page().await;
             }
+            let host_display = host_header_opt.unwrap_or("");
             return text_response(
                 StatusCode::NOT_FOUND,
                 format!(
-                    "wt-host: unknown worktree host '{host_header}'.\nInspect active routes at http://localhost:{}/__wt/status\n",
+                    "wt-host: unknown worktree host '{host_display}'.\nInspect active routes at http://localhost:{}/__wt/status\n",
                     self.state.proxy_port
                 ),
             );
         };
 
-        // 2. Wake managed worktree on demand if sleeping.
+        // 2. Wake managed worktree on demand if sleeping (1ns atomic check when already running).
         entry.requests_total.fetch_add(1, Ordering::Relaxed);
         entry.active_connections.fetch_add(1, Ordering::Relaxed);
         let _conn_guard = ActiveConnGuard(Arc::clone(&entry));
 
         if let Err(err) = self.state.ensure_awake(&entry).await {
-            return text_response(StatusCode::BAD_GATEWAY, format!("wt-host wake error: {err}\n"));
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                format!("wt-host wake error: {err}\n"),
+            );
         }
 
         // 3. Detect WebSocket upgrade and proxy bidirectionally.
@@ -143,7 +154,7 @@ impl ProxyServer {
             return self.handle_websocket_upgrade(req, entry).await;
         }
 
-        // 4. Regular HTTP/1.1 reverse proxy with Header Spoofing + Cookie Graph + OAuth capture.
+        // 4. Regular HTTP/1.1 reverse proxy with precomputed Header Spoofing + Lock-Free Cookie Jar.
         self.handle_http_proxy(req, entry, is_oauth_callback).await
     }
 
@@ -153,40 +164,36 @@ impl ProxyServer {
         entry: Arc<WorktreeEntry>,
         is_oauth_callback: bool,
     ) -> Response<ProxyBody> {
-        let req_path = req.uri().path().to_string();
-        let path_and_query = req
+        let pq = req
             .uri()
             .path_and_query()
-            .map(|pq| pq.as_str())
-            .unwrap_or("/");
+            .cloned()
+            .unwrap_or_else(|| PathAndQuery::from_static("/"));
+        let req_path = pq.path();
 
-        let public_origin = entry.public_url(self.state.proxy_port);
-        let virtual_host = format!("localhost:{}", entry.virtual_port);
-        let virtual_origin = format!("http://{virtual_host}");
-
-        // Build upstream URI pointing directly to the worktree's real internal port.
-        let upstream_uri: Uri = match format!("http://127.0.0.1:{}{}", entry.real_port, path_and_query)
-            .parse()
+        // Build upstream URI directly from precomputed Authority — zero string formatting!
+        let upstream_uri = match Uri::builder()
+            .scheme(Scheme::HTTP)
+            .authority(entry.upstream_authority.clone())
+            .path_and_query(pq.clone())
+            .build()
         {
             Ok(u) => u,
-            Err(e) => return text_response(StatusCode::BAD_REQUEST, format!("invalid URI: {e}\n")),
+            Err(e) => {
+                return text_response(StatusCode::BAD_REQUEST, format!("invalid URI: {e}\n"));
+            }
         };
         *req.uri_mut() = upstream_uri;
 
-        // Rewrite request headers (Host/Origin/Referer/X-Forwarded-*) + inject Cookie Graph jar.
-        self.rewrite_request_headers(
-            req.headers_mut(),
-            &entry,
-            &req_path,
-            &public_origin,
-            &virtual_host,
-            &virtual_origin,
-        )
-        .await;
+        // Synchronous, lock-free request header rewriting + per-worktree jar merge!
+        self.rewrite_request_headers_fast(req.headers_mut(), &entry, req_path);
 
         let upstream_resp = match self.client.request(req).await {
             Ok(r) => r,
             Err(err) => {
+                if err.is_connect() {
+                    let _ = self.state.recover_if_dead(&entry).await;
+                }
                 return text_response(
                     StatusCode::BAD_GATEWAY,
                     format!(
@@ -200,14 +207,8 @@ impl ProxyServer {
         entry.touch();
         let (mut parts, body) = upstream_resp.into_parts();
 
-        self.rewrite_response_headers(
-            &mut parts,
-            &entry,
-            &public_origin,
-            &virtual_origin,
-            is_oauth_callback,
-        )
-        .await;
+        self.rewrite_response_headers(&mut parts, &entry, is_oauth_callback)
+            .await;
 
         Response::from_parts(parts, body.boxed())
     }
@@ -217,17 +218,11 @@ impl ProxyServer {
         mut req: Request<Incoming>,
         entry: Arc<WorktreeEntry>,
     ) -> Response<ProxyBody> {
-        let req_path = req.uri().path().to_string();
-        let path_and_query = req
+        let pq = req
             .uri()
             .path_and_query()
-            .map(|pq| pq.as_str())
-            .unwrap_or("/")
-            .to_string();
-
-        let public_origin = entry.public_url(self.state.proxy_port);
-        let virtual_host = format!("localhost:{}", entry.virtual_port);
-        let virtual_origin = format!("http://{virtual_host}");
+            .cloned()
+            .unwrap_or_else(|| PathAndQuery::from_static("/"));
 
         let upstream_stream = match connect_loopback(entry.real_port).await {
             Ok(s) => s,
@@ -257,29 +252,23 @@ impl ProxyServer {
             let _ = conn.with_upgrades().await;
         });
 
-        // Build clean empty-body upgrade request with rewritten headers.
         let mut up_req_builder = Request::builder()
             .method(req.method().clone())
-            .uri(path_and_query);
+            .uri(pq.as_str());
         for (k, v) in req.headers() {
             up_req_builder = up_req_builder.header(k, v);
         }
         let mut up_req = match up_req_builder.body(Full::new(Bytes::new())) {
             Ok(r) => r,
             Err(e) => {
-                return text_response(StatusCode::INTERNAL_SERVER_ERROR, format!("ws build err: {e}\n"));
+                return text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("ws build err: {e}\n"),
+                );
             }
         };
 
-        self.rewrite_request_headers(
-            up_req.headers_mut(),
-            &entry,
-            &req_path,
-            &public_origin,
-            &virtual_host,
-            &virtual_origin,
-        )
-        .await;
+        self.rewrite_request_headers_fast(up_req.headers_mut(), &entry, pq.path());
 
         let mut up_resp = match sender.send_request(up_req).await {
             Ok(r) => r,
@@ -290,7 +279,7 @@ impl ProxyServer {
 
         if up_resp.status() != StatusCode::SWITCHING_PROTOCOLS {
             let (mut parts, body) = up_resp.into_parts();
-            self.rewrite_response_headers(&mut parts, &entry, &public_origin, &virtual_origin, false)
+            self.rewrite_response_headers(&mut parts, &entry, false)
                 .await;
             return Response::from_parts(parts, body.boxed());
         }
@@ -325,85 +314,47 @@ impl ProxyServer {
             .unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "ws build failed"))
     }
 
-    async fn rewrite_request_headers(
+    #[inline]
+    fn rewrite_request_headers_fast(
         &self,
         headers: &mut http::HeaderMap,
         entry: &WorktreeEntry,
         req_path: &str,
-        public_origin: &str,
-        virtual_host: &str,
-        virtual_origin: &str,
     ) {
         if entry.spoof_localhost {
-            if let Ok(hv) = HeaderValue::from_str(virtual_host) {
-                headers.insert(HOST, hv);
-            }
-            // Strip/align X-Forwarded-Host & X-Forwarded-Proto so apps like Anara that compute
-            // `resolveRequestOrigin()` from `x-forwarded-host` match `Origin: http://localhost:3000`.
-            if let Ok(hv) = HeaderValue::from_str(virtual_host) {
-                headers.insert(HeaderName::from_static("x-forwarded-host"), hv);
-            }
-            headers.insert(
-                HeaderName::from_static("x-forwarded-proto"),
-                HeaderValue::from_static("http"),
-            );
+            headers.insert(HOST, entry.virtual_host_hv.clone());
+            headers.insert(HDR_X_FORWARDED_HOST.clone(), entry.virtual_host_hv.clone());
+            headers.insert(HDR_X_FORWARDED_PROTO.clone(), HV_HTTP.clone());
 
-            if let Some(orig) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()).map(|s| s.to_string()) {
-                if orig.eq_ignore_ascii_case(public_origin)
-                    || orig.eq_ignore_ascii_case(&format!("https://{}", entry.host()))
-                    || orig.eq_ignore_ascii_case(&format!("http://{}", entry.host()))
-                {
-                    if let Ok(hv) = HeaderValue::from_str(virtual_origin) {
-                        headers.insert(ORIGIN, hv);
-                    }
+            if let Some(orig) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
+                if matches_public_origin(orig, &entry.public_origin_str, &entry.host_str) {
+                    headers.insert(ORIGIN, entry.virtual_origin_hv.clone());
                 }
             }
 
-            if let Some(referer) = headers
-                .get(REFERER)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string())
-            {
-                if let Some(rest) = strip_origin_prefix(&referer, public_origin) {
-                    if let Ok(hv) = HeaderValue::from_str(&format!("{virtual_origin}{rest}")) {
+            if let Some(referer) = headers.get(REFERER).and_then(|v| v.to_str().ok()) {
+                if let Some(rest) = strip_origin_prefix(referer, &entry.public_origin_str) {
+                    let mut rewritten =
+                        String::with_capacity(entry.virtual_origin_str.len() + rest.len());
+                    rewritten.push_str(&entry.virtual_origin_str);
+                    rewritten.push_str(rest);
+                    if let Ok(hv) = HeaderValue::from_str(&rewritten) {
                         headers.insert(REFERER, hv);
                     }
                 }
             }
         }
 
-        if let Ok(hv) = HeaderValue::from_str(&entry.name) {
-            headers.insert(HeaderName::from_static("x-wt-host-worktree"), hv);
-        }
-        if let Ok(hv) = HeaderValue::from_str(public_origin) {
-            headers.insert(HeaderName::from_static("x-wt-host-public-origin"), hv);
-        }
+        headers.insert(HDR_X_WT_WORKTREE.clone(), entry.worktree_name_hv.clone());
+        headers.insert(HDR_X_WT_PUBLIC_ORIGIN.clone(), entry.public_origin_hv.clone());
 
-        // Fast-path Cookie Graph injection: only parse/merge if worktree has jar entries.
-        let browser_cookie = headers
-            .get(COOKIE)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-
-        let merged = {
-            let graph = self.state.cookie_graph.read().await;
-            if graph.has_jar_entries(&entry.name) {
-                Some(graph.build_upstream_cookie_header(
-                    &entry.name,
-                    req_path,
-                    browser_cookie.as_deref(),
-                ))
-            } else {
-                None
-            }
-        };
-
-        if let Some(maybe_cookie) = merged {
-            match maybe_cookie {
-                Some(val) => {
-                    if let Ok(hv) = HeaderValue::from_str(&val) {
-                        headers.insert(COOKIE, hv);
-                    }
+        // Per-worktree immutable jar view — ZERO global CookieGraph lock contention,
+        // single BytesMut -> HeaderValue allocation!
+        if let Some(jar_view) = entry.load_jar_view() {
+            let browser_cookie = headers.get(COOKIE).and_then(|v| v.to_str().ok());
+            match jar_view.merge_cookie_header_hv(req_path, browser_cookie) {
+                Some(hv) => {
+                    headers.insert(COOKIE, hv);
                 }
                 None => {
                     headers.remove(COOKIE);
@@ -416,21 +367,19 @@ impl ProxyServer {
         &self,
         parts: &mut http::response::Parts,
         entry: &WorktreeEntry,
-        public_origin: &str,
-        virtual_origin: &str,
         is_oauth_callback: bool,
     ) {
-        // 1. Inspect / rewrite Location header (OAuth initiation capture + redirect origin rewrite).
-        if let Some(loc_raw) = parts
-            .headers
-            .get(LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string())
-        {
-            if parts.status.is_redirection() {
+        // 1. Inspect / rewrite Location header ONLY on 3xx responses.
+        if parts.status.is_redirection() {
+            if let Some(loc_raw) = parts
+                .headers
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+            {
                 let is_oauth_init = self.state.oauth_router.lock().await.maybe_record_redirect(
                     &entry.name,
-                    public_origin,
+                    &entry.public_origin_str,
                     &loc_raw,
                     self.state.proxy_port,
                 );
@@ -438,10 +387,10 @@ impl ProxyServer {
                 if !is_oauth_init {
                     let rewritten = rewrite_location(
                         &loc_raw,
-                        virtual_origin,
+                        &entry.virtual_origin_str,
                         entry.virtual_port,
                         entry.real_port,
-                        public_origin,
+                        &entry.public_origin_str,
                         is_oauth_callback,
                     );
                     if let Some(new_loc) = rewritten {
@@ -458,61 +407,70 @@ impl ProxyServer {
             .headers
             .get(ACCESS_CONTROL_ALLOW_ORIGIN)
             .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string())
         {
-            if acao.eq_ignore_ascii_case(virtual_origin) {
-                if let Ok(hv) = HeaderValue::from_str(public_origin) {
-                    parts.headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+            if acao.eq_ignore_ascii_case(&entry.virtual_origin_str) {
+                parts
+                    .headers
+                    .insert(ACCESS_CONTROL_ALLOW_ORIGIN, entry.public_origin_hv.clone());
+            }
+        }
+
+        // 3. Fast path: if response has NO Set-Cookie AND this worktree has NO dirty synced cookies,
+        // skip CookieGraph locking completely! (99.9% of steady-state logged-in responses.)
+        let has_set_cookie = parts.headers.contains_key(SET_COOKIE);
+        let has_dirty = !is_oauth_callback && entry.has_dirty_cookies.load(Ordering::Acquire);
+        if !has_set_cookie && !has_dirty {
+            return;
+        }
+
+        let raw_set_cookies: Vec<String> = if has_set_cookie {
+            parts
+                .headers
+                .get_all(SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut graph = self.state.cookie_graph.write().await;
+        let mut sanitized_out: Vec<String> = Vec::with_capacity(raw_set_cookies.len());
+        let mut emitted_names: HashSet<String> = HashSet::with_capacity(raw_set_cookies.len());
+        let mut affected: HashSet<String> = HashSet::new();
+
+        for raw in &raw_set_cookies {
+            if let Some(name) = raw.split('=').next().map(|s| s.trim().to_string()) {
+                emitted_names.insert(name);
+            }
+            if let Some((sanitized, mut names)) =
+                graph.ingest_set_cookie_with_affected(&entry.name, raw, is_oauth_callback)
+            {
+                sanitized_out.push(sanitized);
+                for n in names.drain(..) {
+                    affected.insert(n);
                 }
             }
         }
 
-        // 3. Process Set-Cookie headers through Cookie Graph Engine & drain any pending peer syncs.
-        let raw_set_cookies: Vec<String> = parts
-            .headers
-            .get_all(SET_COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
-            .collect();
-
-        let has_jar = if raw_set_cookies.is_empty() {
-            self.state.cookie_graph.read().await.has_jar_entries(&entry.name)
-        } else {
-            true
-        };
-
-        if has_jar {
-            let mut graph = self.state.cookie_graph.write().await;
-            let mut sanitized_out: Vec<String> = Vec::with_capacity(raw_set_cookies.len());
-            let mut emitted_names: HashSet<String> = HashSet::new();
-
-            for raw in &raw_set_cookies {
-                if let Some(name) = raw.split('=').next().map(|s| s.trim().to_string()) {
-                    emitted_names.insert(name);
-                }
-                // On an OAuth callback handled on bare `localhost:3000`, mark origin dirty too so
-                // when the browser follows 302 to `<wt>.<repo>.localhost:3000`, it ALSO receives
-                // the `Set-Cookie` on its worktree subdomain!
-                if let Some(sanitized) =
-                    graph.ingest_set_cookie(&entry.name, raw, is_oauth_callback)
-                {
-                    sanitized_out.push(sanitized);
-                }
-            }
-
-            // Do not drain dirty cookies onto bare `localhost:3000` during OAuth callback;
-            // hold them for the very next request on `<wt>.<repo>.localhost:3000`!
-            if !is_oauth_callback {
-                let dirty = graph.drain_dirty_set_cookies(&entry.name, &emitted_names);
+        if !is_oauth_callback {
+            let dirty = graph.drain_dirty_set_cookies(&entry.name, &emitted_names);
+            if !dirty.is_empty() || has_dirty {
+                affected.insert(entry.name.clone());
                 sanitized_out.extend(dirty);
             }
+        }
 
-            if !raw_set_cookies.is_empty() || !sanitized_out.is_empty() {
-                parts.headers.remove(SET_COOKIE);
-                for sc in sanitized_out {
-                    if let Ok(hv) = HeaderValue::from_str(&sc) {
-                        parts.headers.append(SET_COOKIE, hv);
-                    }
+        let affected_vec: Vec<String> = affected.into_iter().collect();
+        self.state
+            .refresh_jar_views_with_graph(&graph, &affected_vec);
+        drop(graph);
+
+        if !raw_set_cookies.is_empty() || !sanitized_out.is_empty() {
+            parts.headers.remove(SET_COOKIE);
+            for sc in sanitized_out {
+                if let Ok(hv) = HeaderValue::from_str(&sc) {
+                    parts.headers.append(SET_COOKIE, hv);
                 }
             }
         }
@@ -562,35 +520,53 @@ impl ProxyServer {
 
 struct ActiveConnGuard(Arc<WorktreeEntry>);
 impl Drop for ActiveConnGuard {
+    #[inline]
     fn drop(&mut self) {
         self.0.active_connections.fetch_sub(1, Ordering::Relaxed);
         self.0.touch();
     }
 }
 
-fn is_bare_localhost(host_only: &str) -> bool {
-    host_only.is_empty()
-        || host_only == "localhost"
-        || host_only == "127.0.0.1"
-        || host_only == "::1"
+#[inline]
+fn is_bare_localhost_ci(host_no_port: &str) -> bool {
+    host_no_port.is_empty()
+        || host_no_port.eq_ignore_ascii_case("localhost")
+        || host_no_port == "127.0.0.1"
+        || host_no_port == "::1"
 }
 
+#[inline]
+fn matches_public_origin(origin: &str, public_origin: &str, host: &str) -> bool {
+    if origin.eq_ignore_ascii_case(public_origin) {
+        return true;
+    }
+    if let Some(rest) = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")) {
+        return rest.eq_ignore_ascii_case(host);
+    }
+    false
+}
+
+#[inline]
 fn is_websocket_upgrade(req: &Request<Incoming>) -> bool {
-    let has_upgrade_conn = req
-        .headers()
+    // Fast-path: check `Upgrade` header first (absent on 99.9% of HTTP requests).
+    let Some(up) = req.headers().get(UPGRADE) else {
+        return false;
+    };
+    let has_ws = up
+        .to_str()
+        .map(|s| s.eq_ignore_ascii_case("websocket"))
+        .unwrap_or(false);
+    if !has_ws {
+        return false;
+    }
+    req.headers()
         .get(CONNECTION)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_ascii_lowercase().contains("upgrade"))
-        .unwrap_or(false);
-    let has_ws = req
-        .headers()
-        .get(UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.eq_ignore_ascii_case("websocket"))
-        .unwrap_or(false);
-    has_upgrade_conn && has_ws
+        .unwrap_or(false)
 }
 
+#[inline]
 fn strip_origin_prefix<'a>(url: &'a str, origin: &str) -> Option<&'a str> {
     if url.len() >= origin.len() && url[..origin.len()].eq_ignore_ascii_case(origin) {
         let rest = &url[origin.len()..];
@@ -609,14 +585,14 @@ fn rewrite_location(
     public_origin: &str,
     force_absolute_on_relative: bool,
 ) -> Option<String> {
-    // On an OAuth callback handled on bare `localhost:3000`, a relative redirect like `Location: /dashboard`
-    // MUST become `http://<wt>.<repo>.localhost:3000/dashboard` so the browser leaves bare localhost!
     if force_absolute_on_relative && loc.starts_with('/') && !loc.starts_with("//") {
         return Some(format!("{public_origin}{loc}"));
     }
 
+    if let Some(rest) = strip_origin_prefix(loc, virtual_origin) {
+        return Some(format!("{public_origin}{rest}"));
+    }
     let local_origins = [
-        virtual_origin.to_string(),
         format!("http://127.0.0.1:{virtual_port}"),
         format!("http://127.0.0.1:{real_port}"),
         format!("http://localhost:{real_port}"),

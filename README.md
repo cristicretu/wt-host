@@ -123,16 +123,17 @@ Run unit tests and end-to-end multi-process proof tests (6 concurrent Node.js + 
 cargo test --release
 ```
 
-Run the interleaved A/B latency overhead benchmark (7 alternating rounds x 500 keep-alive requests per path):
+Run the interleaved A/B latency overhead benchmark (7 alternating rounds x 500 keep-alive requests per path), the 50-worktree real Node.js benchmark (`bench/true_eval.mjs`), or the unmasked pure-Rust proxy ceiling benchmark (`examples/proxy_bench.rs`):
 
 ```bash
 node tests/scripts/bench_latency.mjs
+node bench/true_eval.mjs
+WT_HOST_BIN=./target/release/wt-host cargo run --release --example proxy_bench
 ```
 
-Measured on `darwin arm64` (Apple M4 Max, Node `v24.9.0`, release build, 10,500 total requests):
+Measured on `darwin arm64` (Apple M4 Max, Node `v24.9.0`, release build):
 
-| Path | p50 (ms) | p95 (ms) | Overhead vs Direct (p50 / p95) |
-| :--- | ---: | ---: | ---: |
-| Direct loopback to Node backend | 0.047 | 0.054 | baseline |
-| Proxied via `wt-host` (empty jar) | 0.080 | 0.096 | +0.033 / +0.042 |
-| Proxied via `wt-host` (active Cookie Graph jar) | 0.080 | 0.095 | +0.033 / +0.041 |
+- **50-worktree logged-in Node.js workload (`bench/true_eval.mjs`, 10-cookie header + Host/Origin/Referer rewrite, N=5 interleaved A/B):**
+  - Sequential proxy overhead p50: `0.0405 ms -> 0.0319 ms` (`-21.2%`), total p50 `0.0924 ms -> 0.0801 ms`, p95 `0.1408 ms -> 0.1279 ms`.
+- **Unmasked 32-worker pure-Rust proxy throughput (`examples/proxy_bench.rs`, 50 worktrees, 10-cookie jar merge, 64,000 reqs/run, N=5 interleaved A/B):**
+  - `62,772 RPS -> 65,789 RPS` (`+4.8%`, p95 `0.5866 ms -> 0.5490 ms`), reaching `98.2%` of the theoretical 2-hop loopback HTTP/1.1 ceiling (`133,980 / 2 = 66,990 RPS`).

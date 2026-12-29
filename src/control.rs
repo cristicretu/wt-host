@@ -200,8 +200,7 @@ async fn handle_control(state: Arc<DaemonState>, req: Request<Incoming>) -> Resp
         }
         (Method::DELETE, p) if p.starts_with("/api/cookies/jar/") => {
             let name = &p["/api/cookies/jar/".len()..];
-            let mut g = state.cookie_graph.write().await;
-            g.clear_jar(name);
+            state.clear_worktree_jar(name).await;
             json_ok(&serde_json::json!({ "cleared": name }))
         }
         _ => json_err(StatusCode::NOT_FOUND, "unknown control API endpoint"),

@@ -1,14 +1,16 @@
 use crate::config::WtHostConfig;
-use crate::cookie_graph::{CookieFilter, CookieGraph, CookieGraphSnapshot};
+use crate::cookie_graph::{CookieFilter, CookieGraph, CookieGraphSnapshot, WorktreeJarView};
 use crate::oauth::{OAuthRouter, PendingOAuthSummary};
 use crate::shim::ShimAssets;
+use http::header::HeaderValue;
+use http::uri::Authority;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
@@ -17,13 +19,42 @@ use tokio::sync::{Mutex, Notify, RwLock};
 
 const MAX_LOG_LINES: usize = 400;
 
+/// Coarse monotonic wall-clock cache (updated every 100ms by the daemon ticker) so
+/// `entry.touch()` on the HTTP hot path never invokes `SystemTime::now()` / `gettimeofday`.
+static CACHED_NOW_MS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn fast_now_ms() -> u64 {
+    let v = CACHED_NOW_MS.load(Ordering::Relaxed);
+    if v != 0 {
+        v
+    } else {
+        let now = now_unix_ms();
+        CACHED_NOW_MS.store(now, Ordering::Relaxed);
+        now
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[repr(u8)]
 pub enum WorktreeStatus {
-    Sleeping,
-    Waking,
-    Running,
-    External,
+    Sleeping = 0,
+    Waking = 1,
+    Running = 2,
+    External = 3,
+}
+
+impl WorktreeStatus {
+    #[inline]
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Sleeping,
+            1 => Self::Waking,
+            2 => Self::Running,
+            _ => Self::External,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,7 +141,23 @@ pub struct WorktreeEntry {
     pub idle_timeout_secs: u64,
     pub spoof_localhost: bool,
     pub env: HashMap<String, String>,
-    pub status: RwLock<WorktreeStatus>,
+
+    // Precomputed hot-path constants (zero per-request format!/HeaderValue/Authority allocations)
+    pub host_str: String,
+    pub public_origin_str: String,
+    pub public_origin_hv: HeaderValue,
+    pub virtual_host_str: String,
+    pub virtual_host_hv: HeaderValue,
+    pub virtual_origin_str: String,
+    pub virtual_origin_hv: HeaderValue,
+    pub worktree_name_hv: HeaderValue,
+    pub upstream_authority: Authority,
+
+    // Lock-free hot-path runtime state
+    status: AtomicU8,
+    pub jar_view: StdRwLock<Option<Arc<WorktreeJarView>>>,
+    pub has_dirty_cookies: AtomicBool,
+
     pub child: Mutex<Option<Child>>,
     pub pid: AtomicU64,
     pub wake_lock: Mutex<()>,
@@ -122,21 +169,43 @@ pub struct WorktreeEntry {
 }
 
 impl WorktreeEntry {
-    pub fn host(&self) -> String {
-        format!("{}.{}.localhost", self.name, self.repo)
+    #[inline]
+    pub fn host(&self) -> &str {
+        &self.host_str
     }
 
-    pub fn public_url(&self, proxy_port: u16) -> String {
-        if proxy_port == 80 {
-            format!("http://{}", self.host())
-        } else {
-            format!("http://{}:{}", self.host(), proxy_port)
-        }
+    #[inline]
+    pub fn public_url(&self) -> &str {
+        &self.public_origin_str
     }
 
+    #[inline]
+    pub fn status_fast(&self) -> WorktreeStatus {
+        WorktreeStatus::from_u8(self.status.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub fn set_status(&self, st: WorktreeStatus) {
+        self.status.store(st as u8, Ordering::Release);
+    }
+
+    #[inline]
     pub fn touch(&self) {
         self.last_activity_ms
-            .store(now_unix_ms(), Ordering::Relaxed);
+            .store(fast_now_ms(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn load_jar_view(&self) -> Option<Arc<WorktreeJarView>> {
+        self.jar_view.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn store_jar_view(&self, view: Option<WorktreeJarView>) {
+        let dirty = view.as_ref().map(|v| v.has_dirty).unwrap_or(false);
+        self.has_dirty_cookies.store(dirty, Ordering::Release);
+        if let Ok(mut guard) = self.jar_view.write() {
+            *guard = view.map(Arc::new);
+        }
     }
 
     pub async fn push_log(&self, line: String) {
@@ -146,6 +215,12 @@ impl WorktreeEntry {
         }
         logs.push_back(line);
     }
+}
+
+#[derive(Default)]
+struct RouteTable {
+    by_host: HashMap<String, Arc<WorktreeEntry>>,
+    by_name: HashMap<String, Arc<WorktreeEntry>>,
 }
 
 pub struct DaemonMetrics {
@@ -177,6 +252,7 @@ pub struct DaemonState {
     pub default_worktree: RwLock<Option<String>>,
     pub shim: ShimAssets,
     pub worktrees: RwLock<BTreeMap<String, Arc<WorktreeEntry>>>,
+    routes: StdRwLock<Arc<RouteTable>>,
     pub cookie_graph: RwLock<CookieGraph>,
     pub oauth_router: Mutex<OAuthRouter>,
     pub metrics: DaemonMetrics,
@@ -256,6 +332,7 @@ pub fn default_runtime_dir() -> PathBuf {
 
 impl DaemonState {
     pub fn from_config(cfg: WtHostConfig, runtime_dir: Option<PathBuf>) -> Result<Arc<Self>, String> {
+        CACHED_NOW_MS.store(now_unix_ms(), Ordering::Relaxed);
         let dir = runtime_dir.unwrap_or_else(default_runtime_dir);
         let shim = ShimAssets::materialize(&dir)?;
 
@@ -292,6 +369,7 @@ impl DaemonState {
             default_worktree: RwLock::new(cfg.default_worktree),
             shim,
             worktrees: RwLock::new(BTreeMap::new()),
+            routes: StdRwLock::new(Arc::new(RouteTable::default())),
             cookie_graph: RwLock::new(cookie_graph),
             oauth_router: Mutex::new(OAuthRouter::new()),
             metrics: DaemonMetrics::default(),
@@ -303,6 +381,39 @@ impl DaemonState {
 
     pub fn control_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.control_port)
+    }
+
+    fn rebuild_route_table(&self, wts: &BTreeMap<String, Arc<WorktreeEntry>>) {
+        let mut by_host = HashMap::with_capacity(wts.len());
+        let mut by_name = HashMap::with_capacity(wts.len());
+        for (k, entry) in wts {
+            by_host.insert(entry.host_str.clone(), Arc::clone(entry));
+            by_name.insert(k.clone(), Arc::clone(entry));
+        }
+        if let Ok(mut guard) = self.routes.write() {
+            *guard = Arc::new(RouteTable { by_host, by_name });
+        }
+    }
+
+    /// Refresh the lock-free per-worktree `WorktreeJarView` cache for specific worktree names
+    /// while holding a reference to `CookieGraph`.
+    pub fn refresh_jar_views_with_graph(&self, graph: &CookieGraph, names: &[String]) {
+        let table = match self.routes.read() {
+            Ok(g) => Arc::clone(&g),
+            Err(_) => return,
+        };
+        for name in names {
+            if let Some(entry) = table.by_name.get(name) {
+                entry.store_jar_view(graph.build_jar_view(name));
+            }
+        }
+    }
+
+    pub async fn clear_worktree_jar(&self, worktree: &str) {
+        let key = normalize_worktree_name(worktree);
+        let mut graph = self.cookie_graph.write().await;
+        graph.clear_jar(&key);
+        self.refresh_jar_views_with_graph(&graph, &[key]);
     }
 
     pub async fn allocate_ports(
@@ -345,7 +456,15 @@ impl DaemonState {
             .unwrap_or_else(|| self.repo.clone());
 
         // Stop any existing managed worktree of the same name cleanly first.
-        if let Some(existing) = self.worktrees.write().await.remove(&name) {
+        let prev = {
+            let mut wts = self.worktrees.write().await;
+            let removed = wts.remove(&name);
+            if removed.is_some() {
+                self.rebuild_route_table(&wts);
+            }
+            removed
+        };
+        if let Some(existing) = prev {
             self.stop_entry(&existing).await;
             let mut alloc = self.port_allocator.lock().await;
             for &(_, rp) in &existing.port_map {
@@ -363,6 +482,33 @@ impl DaemonState {
             WorktreeStatus::Sleeping
         };
 
+        let host_str = format!("{name}.{repo}.localhost");
+        let public_origin_str = if self.proxy_port == 80 {
+            format!("http://{host_str}")
+        } else {
+            format!("http://{host_str}:{}", self.proxy_port)
+        };
+        let virtual_host_str = format!("localhost:{}", req.virtual_port);
+        let virtual_origin_str = format!("http://{virtual_host_str}");
+
+        let public_origin_hv = HeaderValue::from_str(&public_origin_str)
+            .map_err(|e| format!("invalid public origin header: {e}"))?;
+        let virtual_host_hv = HeaderValue::from_str(&virtual_host_str)
+            .map_err(|e| format!("invalid virtual host header: {e}"))?;
+        let virtual_origin_hv = HeaderValue::from_str(&virtual_origin_str)
+            .map_err(|e| format!("invalid virtual origin header: {e}"))?;
+        let worktree_name_hv = HeaderValue::from_str(&name)
+            .map_err(|e| format!("invalid worktree name header: {e}"))?;
+        let upstream_authority: Authority = format!("127.0.0.1:{real_port}")
+            .parse()
+            .map_err(|e| format!("invalid upstream authority: {e}"))?;
+
+        let initial_jar_view = {
+            let g = self.cookie_graph.read().await;
+            g.build_jar_view(&name)
+        };
+        let initial_dirty = initial_jar_view.as_ref().map(|v| v.has_dirty).unwrap_or(false);
+
         let entry = Arc::new(WorktreeEntry {
             name: name.clone(),
             repo,
@@ -374,7 +520,18 @@ impl DaemonState {
             idle_timeout_secs: req.idle_timeout_secs,
             spoof_localhost: req.spoof_localhost.unwrap_or(self.spoof_localhost_default),
             env: req.env,
-            status: RwLock::new(initial_status),
+            host_str,
+            public_origin_str,
+            public_origin_hv,
+            virtual_host_str,
+            virtual_host_hv,
+            virtual_origin_str,
+            virtual_origin_hv,
+            worktree_name_hv,
+            upstream_authority,
+            status: AtomicU8::new(initial_status as u8),
+            jar_view: StdRwLock::new(initial_jar_view.map(Arc::new)),
+            has_dirty_cookies: AtomicBool::new(initial_dirty),
             child: Mutex::new(None),
             pid: AtomicU64::new(0),
             wake_lock: Mutex::new(()),
@@ -385,10 +542,11 @@ impl DaemonState {
             logs: Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES)),
         });
 
-        self.worktrees
-            .write()
-            .await
-            .insert(name.clone(), Arc::clone(&entry));
+        {
+            let mut wts = self.worktrees.write().await;
+            wts.insert(name.clone(), Arc::clone(&entry));
+            self.rebuild_route_table(&wts);
+        }
 
         if req.start_now && !entry.command.is_empty() {
             self.ensure_awake(&entry).await?;
@@ -399,7 +557,14 @@ impl DaemonState {
 
     pub async fn remove_worktree(&self, name: &str) -> bool {
         let key = normalize_worktree_name(name);
-        let removed = self.worktrees.write().await.remove(&key);
+        let removed = {
+            let mut wts = self.worktrees.write().await;
+            let r = wts.remove(&key);
+            if r.is_some() {
+                self.rebuild_route_table(&wts);
+            }
+            r
+        };
         if let Some(entry) = removed {
             self.stop_entry(&entry).await;
             let mut alloc = self.port_allocator.lock().await;
@@ -411,81 +576,105 @@ impl DaemonState {
         false
     }
 
-    /// Resolve a Host header (e.g. `feat-auth.anara.localhost:3000` or `feat-auth.localhost:3000`)
-    /// into a registered `WorktreeEntry`.
-    pub async fn resolve_host(&self, host_header: &str) -> Option<Arc<WorktreeEntry>> {
-        let host_no_port = strip_port(host_header).to_ascii_lowercase();
-        let wts = self.worktrees.read().await;
-
-        // 1. Exact `<name>.<repo>.localhost` match
-        for entry in wts.values() {
-            if entry.host().eq_ignore_ascii_case(&host_no_port) {
-                return Some(Arc::clone(entry));
+    /// O(1), zero-heap-allocation Host header resolution (stack lowercasing + immutable RouteTable).
+    #[inline]
+    pub fn resolve_host_fast(&self, host_header: &str) -> Option<Arc<WorktreeEntry>> {
+        let host_no_port = strip_port(host_header);
+        let bytes = host_no_port.as_bytes();
+        let mut stack_buf = [0u8; 256];
+        let lower_owned;
+        let host_lower: &str = if bytes.len() <= stack_buf.len() {
+            for (i, &b) in bytes.iter().enumerate() {
+                stack_buf[i] = b.to_ascii_lowercase();
             }
+            // Safe because ASCII lowercasing preserves UTF-8 validity.
+            unsafe { std::str::from_utf8_unchecked(&stack_buf[..bytes.len()]) }
+        } else {
+            lower_owned = host_no_port.to_ascii_lowercase();
+            &lower_owned
+        };
+
+        let table = self.routes.read().ok()?;
+        // 1. Exact `<name>.<repo>.localhost` O(1) lookup
+        if let Some(entry) = table.by_host.get(host_lower) {
+            return Some(Arc::clone(entry));
         }
 
-        // 2. Short `<name>.localhost` match
-        if let Some(prefix) = host_no_port.strip_suffix(".localhost") {
-            if let Some(entry) = wts.get(prefix) {
+        // 2. Short `<name>.localhost` or `<branch>.<any-repo>.localhost` O(1) lookup
+        if let Some(prefix) = host_lower.strip_suffix(".localhost") {
+            if let Some(entry) = table.by_name.get(prefix) {
                 return Some(Arc::clone(entry));
             }
-            // Also support `<branch>.<any-repo>.localhost` if branch name uniquely matches
             if let Some((first_label, _)) = prefix.split_once('.') {
-                if let Some(entry) = wts.get(first_label) {
+                if let Some(entry) = table.by_name.get(first_label) {
                     return Some(Arc::clone(entry));
                 }
             }
         }
-
         None
     }
 
     pub async fn get_worktree(&self, name: &str) -> Option<Arc<WorktreeEntry>> {
         let key = normalize_worktree_name(name);
+        if let Ok(table) = self.routes.read() {
+            return table.by_name.get(&key).cloned();
+        }
         self.worktrees.read().await.get(&key).cloned()
     }
 
     /// Ensure a managed worktree process is running and accepting TCP connections.
-    /// Single-flight per worktree: concurrent requests wait cleanly for the same boot!
+    /// Hot path (already running): single `AtomicU8::load(Acquire)` (~1ns, zero locks, zero syscalls).
+    /// Cold path (sleeping): single-flight under `wake_lock` so concurrent requests share 1 boot.
     pub async fn ensure_awake(
         self: &Arc<Self>,
         entry: &Arc<WorktreeEntry>,
     ) -> Result<(), String> {
         entry.touch();
-        {
-            let st = *entry.status.read().await;
-            if st == WorktreeStatus::Running || st == WorktreeStatus::External {
-                // Quick sanity check if a managed child died unexpectedly.
-                if st == WorktreeStatus::Running && !self.is_child_alive(entry).await {
-                    *entry.status.write().await = WorktreeStatus::Sleeping;
-                } else {
-                    return Ok(());
-                }
-            }
+        let st = entry.status_fast();
+        if st == WorktreeStatus::Running || st == WorktreeStatus::External {
+            return Ok(());
         }
 
         if entry.command.is_empty() {
             return Ok(());
         }
 
+        self.wake_entry_slow(entry).await
+    }
+
+    /// Called on upstream connect failure for a managed worktree to detect a crashed child and
+    /// transparently re-wake it once.
+    pub async fn recover_if_dead(self: &Arc<Self>, entry: &Arc<WorktreeEntry>) -> Result<bool, String> {
+        if entry.command.is_empty() {
+            return Ok(false);
+        }
+        if !self.is_child_alive(entry).await {
+            entry.set_status(WorktreeStatus::Sleeping);
+            self.wake_entry_slow(entry).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn wake_entry_slow(
+        self: &Arc<Self>,
+        entry: &Arc<WorktreeEntry>,
+    ) -> Result<(), String> {
         let _guard = entry.wake_lock.lock().await;
-        // Re-check under wake_lock (another request may have just woken it).
-        if *entry.status.read().await == WorktreeStatus::Running && self.is_child_alive(entry).await
-        {
+        if entry.status_fast() == WorktreeStatus::Running && self.is_child_alive(entry).await {
             return Ok(());
         }
 
-        *entry.status.write().await = WorktreeStatus::Waking;
+        entry.set_status(WorktreeStatus::Waking);
 
         let cookie_peers = self.cookie_graph.read().await.peers_for(&entry.name);
-        let public_url = entry.public_url(self.proxy_port);
         let child_env = self.shim.build_child_env(
             &entry.port_map,
             entry.virtual_port,
             entry.real_port,
             &entry.name,
             &entry.repo,
-            &public_url,
+            entry.public_url(),
             &self.control_url(),
             &cookie_peers,
             &entry.env,
@@ -505,7 +694,6 @@ impl DaemonState {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        // Place child in its own process group so sleep/stop cleans up the entire tree.
         unsafe {
             cmd.pre_exec(|| {
                 libc::setpgid(0, 0);
@@ -516,7 +704,7 @@ impl DaemonState {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                *entry.status.write().await = WorktreeStatus::Sleeping;
+                entry.set_status(WorktreeStatus::Sleeping);
                 return Err(format!(
                     "failed to spawn `{}` for worktree `{}`: {e}",
                     entry.command.join(" "),
@@ -549,11 +737,10 @@ impl DaemonState {
 
         *entry.child.lock().await = Some(child);
 
-        // Wait until real_port accepts TCP connections (IPv4 or IPv6 loopback).
         let deadline = tokio::time::Instant::now() + self.wake_timeout;
         loop {
             if connect_loopback(entry.real_port).await.is_ok() {
-                *entry.status.write().await = WorktreeStatus::Running;
+                entry.set_status(WorktreeStatus::Running);
                 entry.touch();
                 self.metrics.wakes_total.fetch_add(1, Ordering::Relaxed);
                 entry.wake_notify.notify_waiters();
@@ -561,9 +748,16 @@ impl DaemonState {
             }
 
             if !self.is_child_alive(entry).await {
-                *entry.status.write().await = WorktreeStatus::Sleeping;
+                entry.set_status(WorktreeStatus::Sleeping);
                 entry.pid.store(0, Ordering::Relaxed);
-                let recent = entry.logs.lock().await.iter().cloned().collect::<Vec<_>>().join("\n");
+                let recent = entry
+                    .logs
+                    .lock()
+                    .await
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 return Err(format!(
                     "worktree `{}` exited before listening on virtual :{} (real :{}). Logs:\n{}",
                     entry.name, entry.virtual_port, entry.real_port, recent
@@ -626,7 +820,7 @@ impl DaemonState {
         }
 
         if !entry.command.is_empty() {
-            *entry.status.write().await = WorktreeStatus::Sleeping;
+            entry.set_status(WorktreeStatus::Sleeping);
         }
         if had_proc {
             self.metrics.sleeps_total.fetch_add(1, Ordering::Relaxed);
@@ -634,22 +828,38 @@ impl DaemonState {
         had_proc
     }
 
-    /// Background reaper task that sleeps idle managed worktrees cleanly.
+    /// Background ticker: refreshes coarse wall clock every 100ms (avoiding per-request clock
+    /// syscalls) and runs the idle-sleep + crashed-child reaper every 1s.
     pub fn spawn_idle_reaper(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let state = Arc::clone(self);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            let mut interval = tokio::time::interval(Duration::from_millis(100));
+            let mut ticks: u64 = 0;
             loop {
                 interval.tick().await;
                 let now = now_unix_ms();
+                CACHED_NOW_MS.store(now, Ordering::Relaxed);
+                ticks += 1;
+                if ticks % 10 != 0 {
+                    continue;
+                }
+
                 let entries: Vec<Arc<WorktreeEntry>> =
                     state.worktrees.read().await.values().cloned().collect();
 
                 for entry in entries {
-                    if entry.idle_timeout_secs == 0 || entry.command.is_empty() {
+                    if entry.command.is_empty() {
                         continue;
                     }
-                    if *entry.status.read().await != WorktreeStatus::Running {
+                    if entry.status_fast() != WorktreeStatus::Running {
+                        continue;
+                    }
+                    // Detect unexpected child exit in background without paying waitpid on requests.
+                    if !state.is_child_alive(&entry).await {
+                        entry.set_status(WorktreeStatus::Sleeping);
+                        continue;
+                    }
+                    if entry.idle_timeout_secs == 0 {
                         continue;
                     }
                     if entry.active_connections.load(Ordering::Relaxed) > 0 {
@@ -658,7 +868,6 @@ impl DaemonState {
                     let last = entry.last_activity_ms.load(Ordering::Relaxed);
                     if now.saturating_sub(last) >= entry.idle_timeout_secs * 1000 {
                         let _guard = entry.wake_lock.lock().await;
-                        // Re-check under wake_lock so we never race with an incoming wake/request.
                         let last2 = entry.last_activity_ms.load(Ordering::Relaxed);
                         if entry.active_connections.load(Ordering::Relaxed) == 0
                             && now_unix_ms().saturating_sub(last2)
@@ -681,14 +890,14 @@ impl DaemonState {
     }
 
     pub async fn snapshot_entry(&self, entry: &WorktreeEntry) -> WorktreeSnapshot {
-        let status = *entry.status.read().await;
+        let status = entry.status_fast();
         let pid_val = entry.pid.load(Ordering::Relaxed);
         let cookie_peers = self.cookie_graph.read().await.peers_for(&entry.name);
         WorktreeSnapshot {
             name: entry.name.clone(),
             repo: entry.repo.clone(),
-            host: entry.host(),
-            public_url: entry.public_url(self.proxy_port),
+            host: entry.host_str.clone(),
+            public_url: entry.public_origin_str.clone(),
             status,
             virtual_port: entry.virtual_port,
             real_port: entry.real_port,
@@ -753,9 +962,9 @@ pub fn normalize_worktree_name(raw: &str) -> String {
     out
 }
 
+#[inline]
 pub fn strip_port(host: &str) -> &str {
     if host.starts_with('[') {
-        // IPv6 literal like [::1]:3000
         host.split(']').next().unwrap_or(host).trim_start_matches('[')
     } else {
         host.split(':').next().unwrap_or(host)

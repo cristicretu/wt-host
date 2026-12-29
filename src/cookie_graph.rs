@@ -1,3 +1,5 @@
+use bytes::BytesMut;
+use http::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -302,6 +304,45 @@ impl CookieGraph {
         self.jars.remove(worktree);
     }
 
+    /// Build a compact immutable read-optimized snapshot of a single worktree's jar
+    /// so hot-path HTTP requests can merge cookies without touching the global CookieGraph lock.
+    pub fn build_jar_view(&self, worktree: &str) -> Option<WorktreeJarView> {
+        let jar = self.jars.get(worktree)?;
+        if jar.is_empty() {
+            return None;
+        }
+        let mut entries: Vec<JarViewEntry> = jar
+            .values()
+            .map(|c| JarViewEntry {
+                name: c.name.clone(),
+                value: c.value.clone(),
+                path: c.path.clone(),
+                deleted: c.deleted || matches!(c.max_age, Some(ma) if ma <= 0),
+                expires_at_secs: c.expires_at_secs,
+                version: c.version,
+            })
+            .collect();
+
+        // Sort so for any cookie name, the highest-specificity path and newest version comes first.
+        entries.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| b.path.len().cmp(&a.path.len()))
+                .then_with(|| b.version.cmp(&a.version))
+        });
+
+        let has_any_expires = entries.iter().any(|e| !e.deleted && e.expires_at_secs.is_some());
+        let has_dirty = jar.values().any(|c| c.dirty_for_browser);
+        let all_root_path = entries.iter().all(|e| e.path.is_empty() || e.path == "/");
+
+        Some(WorktreeJarView {
+            entries,
+            has_any_expires,
+            has_dirty,
+            all_root_path,
+        })
+    }
+
     /// Returns all peers that receive cookies from `worktree` (for agent introspection).
     pub fn peers_for(&self, worktree: &str) -> Vec<String> {
         let mut peers = BTreeSet::new();
@@ -405,16 +446,16 @@ impl CookieGraph {
     }
 
     /// Ingest a backend `Set-Cookie` header for `worktree`.
-    /// Returns the sanitized host-only `Set-Cookie` header to send to the browser.
+    /// Returns `(sanitized_set_cookie_header, affected_worktree_names)`.
     /// If `mark_origin_dirty` is true (e.g., during an OAuth callback handled on bare `localhost:3000`
     /// before redirecting back to `<wt>.<repo>.localhost:3000`), the origin worktree's jar entry
     /// is also marked `dirty_for_browser = true` so the subdomain receives it on redirect!
-    pub fn ingest_set_cookie(
+    pub fn ingest_set_cookie_with_affected(
         &mut self,
         worktree: &str,
         raw_header: &str,
         mark_origin_dirty: bool,
-    ) -> Option<String> {
+    ) -> Option<(String, Vec<String>)> {
         let now = now_unix_secs();
         let mut parsed = parse_set_cookie(raw_header, now)?;
         let version = self.next_version();
@@ -430,10 +471,12 @@ impl CookieGraph {
             .or_default()
             .insert(key.clone(), parsed.clone());
 
+        let mut affected = vec![worktree.to_string()];
+
         // Propagate across Cookie Graph edges.
         let targets = self.propagation_targets(worktree, &parsed.name);
         for target in targets {
-            let jar = self.jars.entry(target).or_default();
+            let jar = self.jars.entry(target.clone()).or_default();
             let should_write = match jar.get(&key) {
                 Some(existing) => existing.version < version,
                 None => true,
@@ -442,10 +485,21 @@ impl CookieGraph {
                 let mut synced = parsed.clone();
                 synced.dirty_for_browser = true;
                 jar.insert(key.clone(), synced);
+                affected.push(target);
             }
         }
 
-        Some(sanitized)
+        Some((sanitized, affected))
+    }
+
+    pub fn ingest_set_cookie(
+        &mut self,
+        worktree: &str,
+        raw_header: &str,
+        mark_origin_dirty: bool,
+    ) -> Option<String> {
+        self.ingest_set_cookie_with_affected(worktree, raw_header, mark_origin_dirty)
+            .map(|(s, _)| s)
     }
 
     /// Fast check to avoid locking/parsing work when a worktree has no stored cookies.
@@ -492,7 +546,7 @@ impl CookieGraph {
 
         // Apply jar entries whose path matches req_path (if multiple paths match same cookie name,
         // longer/more specific path wins, tie-broken by higher version).
-        let mut best_per_name: HashMap<&str, &StoredCookie> = HashMap::new();
+        let mut best_per_name: BTreeMap<&str, &StoredCookie> = BTreeMap::new();
         if let Some(jar) = jar {
             for cookie in jar.values() {
                 if !cookie.path_matches(req_path) {
@@ -585,6 +639,249 @@ impl CookieGraph {
             links: self.links.clone(),
             jars,
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct JarViewEntry {
+    pub name: String,
+    pub value: String,
+    pub path: String,
+    pub deleted: bool,
+    pub expires_at_secs: Option<u64>,
+    pub version: u64,
+}
+
+impl JarViewEntry {
+    #[inline]
+    fn path_matches(&self, req_path: &str) -> bool {
+        if self.path.is_empty() || self.path == "/" {
+            return true;
+        }
+        if req_path == self.path {
+            return true;
+        }
+        if self.path.ends_with('/') {
+            req_path.starts_with(&self.path)
+        } else {
+            req_path.starts_with(&self.path)
+                && req_path.as_bytes().get(self.path.len()) == Some(&b'/')
+        }
+    }
+
+    #[inline]
+    fn is_dead(&self, now_secs: u64) -> bool {
+        if self.deleted {
+            return true;
+        }
+        if let Some(exp) = self.expires_at_secs {
+            return exp <= now_secs;
+        }
+        false
+    }
+}
+
+/// Lock-free read-optimized snapshot of one worktree's authoritative cookie jar.
+#[derive(Debug, Clone)]
+pub struct WorktreeJarView {
+    pub entries: Vec<JarViewEntry>,
+    pub has_any_expires: bool,
+    pub has_dirty: bool,
+    pub all_root_path: bool,
+}
+
+impl WorktreeJarView {
+    /// Merge an incoming browser `Cookie` header with this worktree's jar snapshot directly into
+    /// a `HeaderValue` (1 single `BytesMut` allocation, zero intermediate `Vec`/`String` allocs
+    /// for <=32 browser cookies on root-path jars).
+    pub fn merge_cookie_header_hv(
+        &self,
+        req_path: &str,
+        browser_cookie_header: Option<&str>,
+    ) -> Option<HeaderValue> {
+        let now = if self.has_any_expires {
+            now_unix_secs()
+        } else {
+            0
+        };
+
+        // Fast path: when all jar entries are Path=/ (99.9% of web apps), `self.entries` already
+        // contains at most one entry per name — skip building `active` vec entirely!
+        let mut path_filtered: Vec<&JarViewEntry>;
+        let active_len: usize;
+        let use_all = self.all_root_path;
+
+        if use_all {
+            path_filtered = Vec::new();
+            active_len = self.entries.len();
+        } else {
+            path_filtered = Vec::with_capacity(self.entries.len());
+            let mut last_name: Option<&str> = None;
+            for entry in &self.entries {
+                if last_name == Some(entry.name.as_str()) {
+                    continue;
+                }
+                if entry.path_matches(req_path) {
+                    path_filtered.push(entry);
+                    last_name = Some(entry.name.as_str());
+                }
+            }
+            active_len = path_filtered.len();
+        }
+
+        if active_len == 0 {
+            return browser_cookie_header.and_then(|s| HeaderValue::from_str(s).ok());
+        }
+
+        // Fast path: no browser Cookie header at all.
+        let Some(raw) = browser_cookie_header else {
+            let mut buf = BytesMut::with_capacity(active_len * 48);
+            if use_all {
+                for entry in &self.entries {
+                    if entry.is_dead(now) {
+                        continue;
+                    }
+                    if !buf.is_empty() {
+                        buf.extend_from_slice(b"; ");
+                    }
+                    buf.extend_from_slice(entry.name.as_bytes());
+                    buf.extend_from_slice(b"=");
+                    buf.extend_from_slice(entry.value.as_bytes());
+                }
+            } else {
+                for entry in &path_filtered {
+                    if entry.is_dead(now) {
+                        continue;
+                    }
+                    if !buf.is_empty() {
+                        buf.extend_from_slice(b"; ");
+                    }
+                    buf.extend_from_slice(entry.name.as_bytes());
+                    buf.extend_from_slice(b"=");
+                    buf.extend_from_slice(entry.value.as_bytes());
+                }
+            }
+            return if buf.is_empty() {
+                None
+            } else {
+                HeaderValue::from_maybe_shared(buf.freeze()).ok()
+            };
+        };
+
+        // Stack-backed array for up to 32 browser cookies (zero heap alloc on common path),
+        // spilling to a Vec only if a request sends >32 distinct cookies.
+        let mut stack: [(&str, &str); 32] = [("", ""); 32];
+        let mut stack_len: usize = 0;
+        let mut overflow: Vec<(&str, &str)> = Vec::new();
+        let mut spilled = false;
+
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let k = k.trim();
+                let v = v.trim();
+                if !spilled {
+                    if let Some(slot) = stack[..stack_len].iter_mut().find(|(ek, _)| *ek == k) {
+                        slot.1 = v;
+                    } else if stack_len < stack.len() {
+                        stack[stack_len] = (k, v);
+                        stack_len += 1;
+                    } else {
+                        overflow.extend_from_slice(&stack[..stack_len]);
+                        overflow.push((k, v));
+                        spilled = true;
+                    }
+                } else if let Some(slot) = overflow.iter_mut().find(|(ek, _)| *ek == k) {
+                    slot.1 = v;
+                } else {
+                    overflow.push((k, v));
+                }
+            }
+        }
+
+        // Apply jar entries onto the borrowed slice list.
+        if use_all {
+            for entry in &self.entries {
+                apply_jar_entry(entry, now, &mut stack, &mut stack_len, &mut overflow, &mut spilled);
+            }
+        } else {
+            for entry in &path_filtered {
+                apply_jar_entry(entry, now, &mut stack, &mut stack_len, &mut overflow, &mut spilled);
+            }
+        }
+
+        let pairs: &[(&str, &str)] = if spilled {
+            &overflow
+        } else {
+            &stack[..stack_len]
+        };
+
+        if pairs.is_empty() {
+            return None;
+        }
+
+        let mut buf = BytesMut::with_capacity(raw.len() + active_len * 48);
+        for (i, &(k, v)) in pairs.iter().enumerate() {
+            if i > 0 {
+                buf.extend_from_slice(b"; ");
+            }
+            buf.extend_from_slice(k.as_bytes());
+            buf.extend_from_slice(b"=");
+            buf.extend_from_slice(v.as_bytes());
+        }
+        HeaderValue::from_maybe_shared(buf.freeze()).ok()
+    }
+
+    pub fn merge_cookie_header(
+        &self,
+        req_path: &str,
+        browser_cookie_header: Option<&str>,
+    ) -> Option<String> {
+        self.merge_cookie_header_hv(req_path, browser_cookie_header)
+            .and_then(|hv| hv.to_str().ok().map(|s| s.to_string()))
+    }
+}
+
+#[inline]
+fn apply_jar_entry<'a>(
+    entry: &'a JarViewEntry,
+    now: u64,
+    stack: &mut [(&'a str, &'a str); 32],
+    stack_len: &mut usize,
+    overflow: &mut Vec<(&'a str, &'a str)>,
+    spilled: &mut bool,
+) {
+    let name = entry.name.as_str();
+    let dead = entry.is_dead(now);
+    if !*spilled {
+        if dead {
+            let mut write = 0;
+            for read in 0..*stack_len {
+                if stack[read].0 != name {
+                    stack[write] = stack[read];
+                    write += 1;
+                }
+            }
+            *stack_len = write;
+        } else if let Some(slot) = stack[..*stack_len].iter_mut().find(|(k, _)| *k == name) {
+            slot.1 = entry.value.as_str();
+        } else if *stack_len < stack.len() {
+            stack[*stack_len] = (name, entry.value.as_str());
+            *stack_len += 1;
+        } else {
+            overflow.extend_from_slice(&stack[..*stack_len]);
+            overflow.push((name, entry.value.as_str()));
+            *spilled = true;
+        }
+    } else if dead {
+        overflow.retain(|(k, _)| *k != name);
+    } else if let Some(slot) = overflow.iter_mut().find(|(k, _)| *k == name) {
+        slot.1 = entry.value.as_str();
+    } else {
+        overflow.push((name, entry.value.as_str()));
     }
 }
 
@@ -849,5 +1146,44 @@ mod tests {
         assert!(b_cookies.contains("__Host-session=s1"));
         assert!(b_cookies.contains("better-auth.session_token=tok"));
         assert!(!b_cookies.contains("csrf_token"));
+    }
+
+    #[test]
+    fn jar_view_matches_reference_merge_byte_for_byte() {
+        let mut g = CookieGraph::new(false);
+        g.ingest_set_cookie("a", "session=root_tok; Path=/; HttpOnly", false);
+        g.ingest_set_cookie("a", "session=api_tok; Path=/api; HttpOnly", false);
+        g.ingest_set_cookie("a", "__Host-dt=dev123; Path=/; Secure", false);
+        g.ingest_set_cookie("a", "gone=; Path=/; Max-Age=0", false);
+        g.ingest_set_cookie("a", "old_exp=x; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT", false);
+        g.ingest_set_cookie("a", "future=ok; Path=/; Expires=Wed, 21 Oct 2037 07:28:00 GMT", false);
+
+        let view = g.build_jar_view("a").expect("non-empty jar view");
+
+        let huge_40 = (0..40)
+            .map(|i| format!("c{i}=v{i}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let browser_cases = [
+            None,
+            Some(""),
+            Some("   ; malformed ; "),
+            Some("theme=dark; session=stale; gone=still_here"),
+            Some("dup=1; session=old; dup=2; old_exp=stale; __Host-dt=old; extra=val%3D1"),
+            Some("gone=1; old_exp=2"),
+            Some(huge_40.as_str()),
+        ];
+        let paths = ["/", "/dashboard", "/api", "/api/users", "/apiv2"];
+
+        for path in paths {
+            for browser in browser_cases {
+                let expected = g.build_upstream_cookie_header("a", path, browser);
+                let actual = view.merge_cookie_header(path, browser);
+                assert_eq!(
+                    actual, expected,
+                    "parity mismatch for path={path:?}, browser={browser:?}"
+                );
+            }
+        }
     }
 }
