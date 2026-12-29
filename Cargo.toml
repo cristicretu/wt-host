@@ -1,6 +1,6 @@
 [package]
 name = "wt-host"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Zero-port-collision dev server router, localhost:3000 socket virtualization engine, and arbitrary cookie-sharing graph for parallel git worktrees"
 license = "MIT"

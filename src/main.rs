@@ -481,6 +481,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                         virtual_port: wt.virtual_port,
                         extra_virtual_ports: wt.extra_virtual_ports,
                         real_port: None,
+                        port_map: vec![],
                         idle_timeout_secs: wt.idle_timeout_secs,
                         spoof_localhost: wt.spoof_localhost,
                         env: wt.env,
@@ -630,6 +631,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 virtual_port: resolved_vport,
                 extra_virtual_ports: merged_extra,
                 real_port: None,
+                port_map: vec![],
                 idle_timeout_secs: 0,
                 spoof_localhost: if no_spoof { Some(false) } else { None },
                 env: HashMap::new(),
@@ -710,23 +712,28 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .spawn()
                 .map_err(|e| format!("failed to spawn `{}`: {e}", cmd.join(" ")))?;
 
+            let running = RegisterWorktreeRequest {
+                name: registered_name.clone(),
+                port_map,
+                ..body
+            };
             let exit_code = tokio::select! {
                 res = child.wait() => {
                     res.map(|s| s.code().unwrap_or(0)).unwrap_or(1)
                 }
-                _ = wait_for_shutdown_signal() => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    130
+                _ = keep_registered(&ctrl, &running, real_port) => unreachable!(),
+                signal = wait_for_shutdown_signal() => {
+                    stop_process_tree(&mut child, signal).await;
+                    128 + signal
                 }
             };
 
-            let _ = http_request_json::<serde_json::Value>(
-                "DELETE",
-                &format!("{ctrl}/api/worktrees/{registered_name}"),
-                None,
-            )
-            .await;
+            // The name may belong to a second run by now, started in the same worktree.
+            let url = format!("{ctrl}/api/worktrees/{registered_name}");
+            let owner = http_request_json::<serde_json::Value>("GET", &url, None).await;
+            if !owner.is_ok_and(|w| w["real_port"] != real_port) {
+                let _ = http_request_json::<serde_json::Value>("DELETE", &url, None).await;
+            }
 
             if exit_code != 0 {
                 std::process::exit(exit_code);
@@ -789,6 +796,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 virtual_port: resolved_vport,
                 extra_virtual_ports: merged_extra,
                 real_port: None,
+                port_map: vec![],
                 idle_timeout_secs: idle_timeout,
                 spoof_localhost: if no_spoof { Some(false) } else { None },
                 env: HashMap::new(),
@@ -1008,6 +1016,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 virtual_port: port,
                 extra_virtual_ports: vec![],
                 real_port: Some(port),
+                port_map: vec![],
                 idle_timeout_secs: 0,
                 spoof_localhost: if no_spoof { Some(false) } else { None },
                 env: HashMap::new(),
@@ -1349,6 +1358,46 @@ async fn run(cli: Cli) -> Result<(), String> {
     }
 }
 
+/// Register a running server again when the daemon that knew it was restarted (after an update or a
+/// crash), or when a second run took over its name and has ended. Never returns.
+///
+/// A name that `wt-host remove` took away stays away.
+async fn keep_registered(ctrl: &str, running: &RegisterWorktreeRequest, real_port: u16) {
+    let health_url = format!("{ctrl}/api/health");
+    let worktree_url = format!("{ctrl}/api/worktrees/{}", running.name);
+    let instance_of = |health: &serde_json::Value| health["instance"].as_str().map(str::to_string);
+
+    let mut known_instance = match http_request_json::<()>("GET", &health_url, None).await {
+        Ok(health) => instance_of(&health),
+        Err(_) => None,
+    };
+    let mut taken_over = false;
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let Ok(health) = http_request_json::<()>("GET", &health_url, None).await else {
+            continue;
+        };
+        let instance = instance_of(&health);
+        match http_request_json::<()>("GET", &worktree_url, None).await {
+            Ok(current) => {
+                taken_over = current["real_port"] != real_port;
+                known_instance = instance;
+            }
+            Err(e) if e.starts_with("HTTP 404") => {
+                if instance == known_instance && !taken_over {
+                    continue;
+                }
+                let url = format!("{ctrl}/api/worktrees");
+                if http_request_json("POST", &url, Some(running)).await.is_ok() {
+                    taken_over = false;
+                    known_instance = instance;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 /// If the daemon is not already responding at `ctrl`, spawn it detached in the background and
 /// wait up to 3s for `/api/health`.
 async fn ensure_daemon_running(
@@ -1485,20 +1534,80 @@ fn detect_default_dev_command(cwd: &std::path::Path) -> Option<Vec<String>> {
     })
 }
 
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = signal(SignalKind::terminate()).expect("sigterm handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
+/// Returns the number of the signal that arrived. SIGHUP is a terminal being closed.
+async fn wait_for_shutdown_signal() -> i32 {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut sigterm = signal(SignalKind::terminate()).expect("sigterm handler");
+    let mut sighup = signal(SignalKind::hangup()).expect("sighup handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => libc::SIGINT,
+        _ = sigterm.recv() => libc::SIGTERM,
+        _ = sighup.recv() => libc::SIGHUP,
+    }
+}
+
+/// Every process started by `root`, directly or not. `npm run dev` is three deep: npm, sh, node.
+fn descendants(root: i32) -> Vec<i32> {
+    let Ok(ps) = std::process::Command::new("ps")
+        .args(["-axo", "pid=,ppid="])
+        .output()
+    else {
+        return vec![];
+    };
+    let table = String::from_utf8_lossy(&ps.stdout);
+    let pairs: Vec<(i32, i32)> = table
+        .lines()
+        .filter_map(|line| {
+            let mut columns = line.split_whitespace().map(str::parse);
+            Some((columns.next()?.ok()?, columns.next()?.ok()?))
+        })
+        .collect();
+    let mut found = vec![root];
+    let mut next = 0;
+    while next < found.len() {
+        let parent = found[next];
+        found.extend(pairs.iter().filter(|(_, pp)| *pp == parent).map(|(p, _)| *p));
+        next += 1;
+    }
+    found.split_off(1)
+}
+
+/// Stop a dev server with everything it started. Killing only the first process leaves the actual
+/// server running when it was started through `npm` or a shell.
+async fn stop_process_tree(child: &mut tokio::process::Child, signal: i32) {
+    let Some(root) = child.id().map(|pid| pid as i32) else {
+        return;
+    };
+    let mut tree = descendants(root);
+    tree.push(root);
+    let send = |pids: &[i32], signal: i32| {
+        for &pid in pids {
+            unsafe { libc::kill(pid, signal) };
         }
+    };
+
+    // Ctrl+C in a terminal goes to all of them without our help
+    let mut terminate_after = Some(Duration::from_millis(1000));
+    if signal != libc::SIGINT {
+        send(&tree, signal);
+        terminate_after = (signal != libc::SIGTERM).then_some(Duration::from_millis(1000));
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(5) {
+        let _ = child.try_wait();
+        tree.retain(|&pid| unsafe { libc::kill(pid, 0) } == 0);
+        if tree.is_empty() {
+            return;
+        }
+        if terminate_after.is_some_and(|after| started.elapsed() >= after) {
+            send(&tree, libc::SIGTERM);
+            terminate_after = None;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    send(&tree, libc::SIGKILL);
+    let _ = child.wait().await;
 }
 
 /// Lightweight HTTP/1.1 JSON client using hyper.

@@ -12,7 +12,7 @@ use http::header::HeaderValue;
 use http::uri::Authority;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::net::TcpListener;
+use std::net::{Ipv6Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -79,6 +79,10 @@ pub struct RegisterWorktreeRequest {
     /// Optional explicit real port (for externally-managed worktrees or tests).
     #[serde(default)]
     pub real_port: Option<u16>,
+    /// `(virtual, real)` ports of a server that is running already, from its earlier registration.
+    /// `wt-host run` sends it when the daemon was restarted under a running server.
+    #[serde(default)]
+    pub port_map: Vec<(u16, u16)>,
     #[serde(default)]
     pub idle_timeout_secs: u64,
     #[serde(default)]
@@ -323,6 +327,8 @@ pub struct DaemonState {
     pub oauth_router: Mutex<OAuthRouter>,
     pub metrics: DaemonMetrics,
     port_allocator: Mutex<PortAllocator>,
+    /// Differs for every start of the daemon.
+    pub instance: String,
 }
 
 struct PortAllocator {
@@ -367,12 +373,22 @@ impl PortAllocator {
 }
 
 fn is_port_free(port: u16) -> bool {
-    let v4 = TcpListener::bind(("127.0.0.1", port)).is_ok();
+    let loopback = [
+        SocketAddr::from(([127, 0, 0, 1], port)),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+    ];
+    // Binding to loopback works on macOS while a server listens on all addresses (Node's default),
+    // so ask whether someone answers first.
+    let answers = |addr| std::net::TcpStream::connect_timeout(addr, Duration::from_millis(100)).is_ok();
+    if loopback.iter().any(answers) {
+        return false;
+    }
+    let v4 = TcpListener::bind(loopback[0]).is_ok();
     if !v4 {
         return false;
     }
     // Also ensure nothing is already bound exclusively on IPv6 loopback for this port.
-    match TcpListener::bind(("::1", port)) {
+    match TcpListener::bind(loopback[1]) {
         Ok(_) => true,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => false,
         Err(_) => true, // IPv6 disabled on host
@@ -470,6 +486,7 @@ impl DaemonState {
             oauth_router: Mutex::new(OAuthRouter::new()),
             metrics: DaemonMetrics::default(),
             port_allocator: Mutex::new(PortAllocator::new(cfg.port_range_start)),
+            instance: format!("{}-{}", std::process::id(), now_unix_ms()),
         });
 
         Ok(state)
@@ -512,6 +529,7 @@ impl DaemonState {
                     virtual_port: wt.virtual_port,
                     extra_virtual_ports: wt.extra_virtual_ports,
                     real_port: None,
+                    port_map: vec![],
                     idle_timeout_secs: wt.idle_timeout_secs,
                     spoof_localhost: Some(wt.spoof_localhost),
                     env: wt.env,
@@ -674,9 +692,20 @@ impl DaemonState {
             }
         }
 
-        let (real_port, port_map) = self
-            .allocate_ports(req.virtual_port, &req.extra_virtual_ports, req.real_port)
-            .await?;
+        let running_on = req.port_map.iter().find(|(vp, _)| *vp == req.virtual_port);
+        let (real_port, port_map) = match running_on {
+            Some(&(_, real_port)) => {
+                let mut alloc = self.port_allocator.lock().await;
+                for &(_, rp) in &req.port_map {
+                    alloc.reserve(rp);
+                }
+                (real_port, req.port_map.clone())
+            }
+            None => {
+                self.allocate_ports(req.virtual_port, &req.extra_virtual_ports, req.real_port)
+                    .await?
+            }
+        };
 
         let initial_status = if req.command.is_empty() {
             WorktreeStatus::External
@@ -1521,5 +1550,20 @@ pub async fn connect_loopback(port: u16) -> std::io::Result<TcpStream> {
             }
             Err(_) => Err(v4_err),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_port_is_taken_however_the_server_listens() {
+        for addr in ["127.0.0.1:0", "0.0.0.0:0", "[::1]:0", "[::]:0"] {
+            let server = TcpListener::bind(addr).unwrap();
+            let port = server.local_addr().unwrap().port();
+            assert!(!is_port_free(port), "{addr}");
+        }
+        assert!((45_000..45_050).any(is_port_free));
     }
 }

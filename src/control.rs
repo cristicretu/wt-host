@@ -132,7 +132,9 @@ async fn handle_control(state: Arc<DaemonState>, req: Request<Incoming>) -> Resp
                 br#"{"error":"use POST /mcp for Streamable HTTP MCP requests"}"#,
             )))
             .unwrap(),
-        (Method::GET, "/api/health") => json_ok(&serde_json::json!({ "ok": true })),
+        (Method::GET, "/api/health") => {
+            json_ok(&serde_json::json!({ "ok": true, "instance": state.instance }))
+        }
         (Method::GET, "/api/status") => {
             let mut buf = Vec::with_capacity(8192);
             if state.write_status_json(&mut buf).await.is_ok() {
@@ -227,6 +229,13 @@ async fn handle_control(state: Arc<DaemonState>, req: Request<Incoming>) -> Resp
             drop(g);
             state.mark_persist_dirty();
             json_ok(&serde_json::json!({ "removed": removed, "cookies": snap }))
+        }
+        (Method::GET, p) if p.starts_with("/api/worktrees/") => {
+            let name = &p["/api/worktrees/".len()..];
+            match state.get_worktree(name).await {
+                Some(entry) => json_ok(&state.snapshot_entry(&entry).await),
+                None => json_err(StatusCode::NOT_FOUND, "unknown worktree"),
+            }
         }
         (Method::DELETE, p) if p.starts_with("/api/worktrees/") => {
             let name = &p["/api/worktrees/".len()..];

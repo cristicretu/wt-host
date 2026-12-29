@@ -148,6 +148,7 @@ async fn proof_gate_1_six_parallel_port_3000_node_and_bun_plus_oauth_and_ws() {
                 virtual_port: 3000,
                 extra_virtual_ports: vec![42069],
                 real_port: None,
+                port_map: vec![],
                 idle_timeout_secs: 0,
                 spoof_localhost: Some(true),
                 env,
@@ -176,6 +177,7 @@ async fn proof_gate_1_six_parallel_port_3000_node_and_bun_plus_oauth_and_ws() {
                 virtual_port: 3000,
                 extra_virtual_ports: vec![],
                 real_port: None,
+                port_map: vec![],
                 idle_timeout_secs: 0,
                 spoof_localhost: Some(true),
                 env,
@@ -416,6 +418,7 @@ async fn proof_gate_2_cookie_graph_all_topologies_e2e() {
                 virtual_port: 3000,
                 extra_virtual_ports: vec![],
                 real_port: None,
+                port_map: vec![],
                 idle_timeout_secs: 0,
                 spoof_localhost: Some(true),
                 env,
@@ -655,6 +658,7 @@ async fn proof_gate_3_lazy_wake_and_auto_sleep() {
             virtual_port: 3000,
             extra_virtual_ports: vec![],
             real_port: None,
+            port_map: vec![],
             idle_timeout_secs: 2,
             spoof_localhost: Some(true),
             env,
@@ -872,11 +876,21 @@ async fn proof_gate_4_cli_binary_end_to_end() {
     let wt_a = wts.iter().find(|w| w["name"] == "cli-a").unwrap();
     assert_eq!(wt_a["cookie_peers"], serde_json::json!(["cli-b"]));
 
-    let _ = run_a.kill().await;
-    let _ = run_b.kill().await;
+    // Stopping `run` stops the server behind it and takes its name away
+    for run in [&mut run_a, &mut run_b] {
+        unsafe { libc::kill(run.id().unwrap() as i32, libc::SIGTERM) };
+        let _ = run.wait().await;
+    }
+    let left: serde_json::Value = client
+        .get(format!("{ctrl_url}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(left["worktrees"].as_array().unwrap().len(), 0);
     let _ = daemon.kill().await;
-    let _ = run_a.wait().await;
-    let _ = run_b.wait().await;
     let _ = daemon.wait().await;
 }
 
@@ -946,6 +960,7 @@ async fn proof_gate_5_https_http2_dynamic_sni() {
                 virtual_port: 3000,
                 extra_virtual_ports: vec![],
                 real_port: None,
+                port_map: vec![],
                 idle_timeout_secs: 0,
                 spoof_localhost: Some(true),
                 env,
@@ -1209,6 +1224,7 @@ async fn proof_gate_7_sip_absolute_path_node_guard_and_dns_limits() {
                 virtual_port: 3000,
                 extra_virtual_ports: vec![],
                 real_port: None,
+                port_map: vec![],
                 idle_timeout_secs: 0,
                 spoof_localhost: Some(true),
                 env,
@@ -1587,6 +1603,7 @@ async fn proof_gate_9_portless_dx_features() {
             virtual_port: 3000,
             extra_virtual_ports: vec![],
             real_port: None,
+            port_map: vec![],
             idle_timeout_secs: 0,
             spoof_localhost: Some(true),
             env: env_a,
@@ -1604,6 +1621,7 @@ async fn proof_gate_9_portless_dx_features() {
                 virtual_port: 3000,
                 extra_virtual_ports: vec![],
                 real_port: None,
+                port_map: vec![],
                 idle_timeout_secs: 0,
                 spoof_localhost: Some(true),
                 env: HashMap::new(),

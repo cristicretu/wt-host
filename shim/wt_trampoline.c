@@ -39,6 +39,31 @@ static int is_executable_file(const char *path) {
     return access(path, X_OK) == 0;
 }
 
+#if defined(__APPLE__)
+/*
+ * Tools in /usr/bin are SIP-protected, so the shim is stripped from them. `python3` there only
+ * starts the one in Xcode or the Command Line Tools, which is not protected: use that directly.
+ */
+static int find_developer_tool(const char *prog, char *out, size_t out_size) {
+    char selected[PATH_MAX];
+    ssize_t len = readlink("/var/db/xcode_select_link", selected, sizeof(selected) - 1);
+    selected[len > 0 ? len : 0] = '\0';
+
+    const char *dirs[] = {
+        getenv("DEVELOPER_DIR"),
+        selected,
+        "/Applications/Xcode.app/Contents/Developer",
+        "/Library/Developer/CommandLineTools",
+    };
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        if (!dirs[i] || dirs[i][0] == '\0') continue;
+        int n = snprintf(out, out_size, "%s/usr/bin/%s", dirs[i], prog);
+        if (n > 0 && (size_t)n < out_size && is_executable_file(out)) return 1;
+    }
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc < 1) return 127;
 
@@ -95,6 +120,20 @@ int main(int argc, char **argv) {
         if (have_self && realpath(candidate, real_cand) != NULL) {
             if (strcmp(real_self, real_cand) == 0) continue;
         }
+
+#if defined(__APPLE__)
+        if (strncmp(candidate, "/usr/bin/", 9) == 0) {
+            char tool[PATH_MAX];
+            if (find_developer_tool(prog, tool, sizeof(tool))) {
+                strcpy(candidate, tool);
+            } else {
+                fprintf(stderr,
+                        "wt-host: macOS protects %s, so it uses its real ports instead of the "
+                        "worktree's. A %s from Homebrew works.\n",
+                        candidate, prog);
+            }
+        }
+#endif
 
         free(path_copy);
         execv(candidate, argv);

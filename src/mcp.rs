@@ -860,6 +860,7 @@ mod tests {
                 virtual_port: 3000,
                 extra_virtual_ports: vec![42069],
                 real_port: None,
+                port_map: vec![],
                 idle_timeout_secs: 300,
                 spoof_localhost: Some(true),
                 env: Default::default(),
