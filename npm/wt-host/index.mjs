@@ -44,6 +44,31 @@ export function wakeWorktree(worktree, controlUrl) {
   return ctrlFetch("POST", `/api/worktrees/${encodeURIComponent(worktree)}/wake`, undefined, controlUrl);
 }
 
+export function waitReady(worktree, opts = {}, controlUrl) {
+  return ctrlFetch(
+    "POST",
+    `/api/worktrees/${encodeURIComponent(worktree)}/wait`,
+    opts,
+    controlUrl
+  );
+}
+
+export function aliasPort(name, port, opts = {}, controlUrl) {
+  return ctrlFetch(
+    "POST",
+    "/api/worktrees",
+    {
+      name,
+      repo: opts.repo,
+      command: [],
+      virtual_port: port,
+      real_port: port,
+      spoof_localhost: opts.spoofLocalhost,
+    },
+    controlUrl
+  );
+}
+
 export function sleepWorktree(worktree, controlUrl) {
   return ctrlFetch("POST", `/api/worktrees/${encodeURIComponent(worktree)}/sleep`, undefined, controlUrl);
 }

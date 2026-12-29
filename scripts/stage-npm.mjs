@@ -51,6 +51,7 @@ function syncPackageVersions(version) {
   }
 
   fs.copyFileSync(path.join(ROOT, "README.md"), path.join(ROOT, "npm/wt-host/README.md"));
+  fs.copyFileSync(path.join(ROOT, "SKILL.md"), path.join(ROOT, "npm/wt-host/SKILL.md"));
   fs.copyFileSync(path.join(ROOT, "LICENSE"), path.join(ROOT, "npm/wt-host/LICENSE"));
   for (const dir of platDirs) {
     fs.copyFileSync(path.join(ROOT, "LICENSE"), path.join(ROOT, "npm/platforms", dir, "LICENSE"));

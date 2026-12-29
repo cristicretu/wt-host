@@ -13,7 +13,9 @@ use wt_host::mcp::run_mcp_stdio;
 use wt_host::proxy::{bind_proxy_listener, ProxyServer};
 use wt_host::setup::{run_doctor, run_init, run_setup, uninstall_launch_agent, SetupOptions};
 use wt_host::shim::ShimAssets;
-use wt_host::state::{default_runtime_dir, DaemonState, RegisterWorktreeRequest, StatusResponse};
+use wt_host::state::{
+    default_runtime_dir, DaemonState, ReadinessResult, RegisterWorktreeRequest, StatusResponse,
+};
 use wt_host::tls::{build_tls_acceptor, default_cert_dir, LocalCa};
 
 #[derive(Parser)]
@@ -33,7 +35,7 @@ struct Cli {
     control: String,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -43,9 +45,12 @@ enum Commands {
         /// Optional path to wt-host.toml
         #[arg(short, long)]
         config: Option<PathBuf>,
-        /// Repo name used in <worktree>.<repo>.localhost
+        /// Repo name used in <worktree>.<repo>.<tld>
         #[arg(long)]
         repo: Option<String>,
+        /// Custom TLD/domain suffix (default: localhost; e.g. dev or local.company.dev for Apple Sign In)
+        #[arg(long)]
+        tld: Option<String>,
         /// Public HTTP proxy port (default 3000)
         #[arg(short, long)]
         port: Option<u16>,
@@ -167,6 +172,53 @@ enum Commands {
         /// Open the HTTPS URL if TLS is enabled
         #[arg(long)]
         https: bool,
+    },
+
+    /// Print only a worktree's URL for shell scripts (auto-detects current git worktree if omitted)
+    Get {
+        /// Worktree name (defaults to current git worktree)
+        worktree: Option<String>,
+        /// Print the HTTPS URL if TLS is enabled
+        #[arg(long)]
+        https: bool,
+    },
+
+    /// Alias an already-running local server port (e.g. Docker Compose, Storybook) to a named URL
+    Alias {
+        /// Subdomain / route name (e.g. api, storybook, studio)
+        name: String,
+        /// Existing localhost port the service is already listening on
+        port: u16,
+        /// Optional repo override (auto-detected from git if omitted)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Disable localhost Host/Origin spoofing for this alias
+        #[arg(long)]
+        no_spoof: bool,
+        /// Do not auto-start the daemon if it is not running
+        #[arg(long)]
+        no_auto_daemon: bool,
+    },
+
+    /// Wait until a worktree is registered, accepting TCP connections, and optionally returning a healthy HTTP status
+    Wait {
+        /// Worktree name (auto-detected from current git worktree if omitted)
+        worktree: Option<String>,
+        /// Optional HTTP path to probe (e.g. / or /api/health)
+        #[arg(long)]
+        path: Option<String>,
+        /// Optional exact HTTP status code required (defaults to any status < 500 when --path is set)
+        #[arg(long)]
+        status: Option<u16>,
+        /// Timeout in milliseconds (default 30000)
+        #[arg(long, default_value_t = 30_000)]
+        timeout_ms: u64,
+        /// Do not automatically wake a sleeping managed worktree
+        #[arg(long)]
+        no_wake: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Manage the local HTTPS Root CA used for *.localhost + HTTP/2
@@ -322,10 +374,32 @@ async fn main() {
 
 async fn run(cli: Cli) -> Result<(), String> {
     let ctrl = cli.control.trim_end_matches('/').to_string();
-    match cli.command {
+    let command = match cli.command {
+        Some(c) => c,
+        None => {
+            let cwd = std::env::current_dir().map_err(|e| format!("cannot read cwd: {e}"))?;
+            let auto_cmd = detect_default_dev_command(&cwd).ok_or_else(|| {
+                "no subcommand given and no `scripts.dev` found in package.json.\n\
+                 Usage:\n  wt-host                    # auto-run package.json dev script\n  wt-host run -- pnpm dev    # run any command in current worktree\n  wt-host status             # inspect active routes"
+                    .to_string()
+            })?;
+            Commands::Run {
+                worktree: None,
+                repo: None,
+                virtual_port: None,
+                extra_virtual_ports: Vec::new(),
+                no_spoof: false,
+                no_auto_daemon: false,
+                tls: false,
+                cmd: auto_cmd,
+            }
+        }
+    };
+    match command {
         Commands::Daemon {
             config,
             repo,
+            tld,
             port,
             tls,
             https_port,
@@ -350,6 +424,9 @@ async fn run(cli: Cli) -> Result<(), String> {
             };
             if let Some(r) = repo {
                 cfg.repo = r;
+            }
+            if let Some(t) = tld {
+                cfg.tld = wt_host::config::normalize_tld(&t);
             }
             if let Some(p) = port {
                 cfg.proxy_port = p;
@@ -447,16 +524,18 @@ async fn run(cli: Cli) -> Result<(), String> {
                 })?;
 
             eprintln!(
-                "wt-host daemon listening: http=http://*.{}.localhost:{} control={} shim={}",
+                "wt-host daemon listening: http=http://*.{}.{}:{} control={} shim={}",
                 state.repo,
+                state.tld,
                 state.proxy_port,
                 state.control_url(),
                 state.shim.shim_lib_path.display()
             );
             if let Some((hp, ref ca, _, _, _)) = tls_bundle {
                 eprintln!(
-                    "wt-host HTTPS/HTTP2 listening: https=https://*.{}.localhost:{} ca={}",
+                    "wt-host HTTPS/HTTP2 listening: https=https://*.{}.{}:{} ca={}",
                     state.repo,
+                    state.tld,
                     hp,
                     ca.ca_cert_path.display()
                 );
@@ -585,6 +664,13 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .unwrap_or_default();
 
             let shim = ShimAssets::materialize(&default_runtime_dir())?;
+            let host_str = resp_val["host"].as_str().unwrap_or("");
+            let reg_tld = host_str
+                .strip_prefix(&format!("{registered_name}.{reg_repo}."))
+                .filter(|s| !s.is_empty())
+                .unwrap_or("localhost");
+            let ca_path = default_cert_dir().join("ca-cert.pem");
+            let ca_opt = ca_path.is_file().then_some(ca_path.as_path());
             let child_env = shim.build_child_env(
                 &port_map,
                 resolved_vport,
@@ -595,6 +681,8 @@ async fn run(cli: Cli) -> Result<(), String> {
                 &ctrl,
                 &cookie_peers,
                 &HashMap::new(),
+                reg_tld,
+                ca_opt,
             );
 
             let https_suffix = https_url
@@ -852,6 +940,140 @@ async fn run(cli: Cli) -> Result<(), String> {
                 "xdg-open"
             };
             let _ = std::process::Command::new(opener).arg(url).spawn();
+            Ok(())
+        }
+
+        Commands::Get { worktree, https } => {
+            let target_wt = worktree
+                .or_else(|| {
+                    std::env::current_dir()
+                        .ok()
+                        .as_deref()
+                        .and_then(detect_git_context)
+                        .map(|d| d.worktree)
+                })
+                .ok_or_else(|| "specify a worktree name or run inside a git repo".to_string())?;
+
+            let val = http_request_json::<serde_json::Value>(
+                "GET",
+                &format!("{ctrl}/api/status"),
+                None,
+            )
+            .await?;
+            let st: StatusResponse =
+                serde_json::from_value(val).map_err(|e| format!("parse error: {e}"))?;
+            let norm = wt_host::state::normalize_worktree_name(&target_wt);
+            let wt = st
+                .worktrees
+                .iter()
+                .find(|w| w.name == norm)
+                .ok_or_else(|| format!("worktree '{norm}' is not registered"))?;
+
+            let url = if https {
+                wt.https_url.as_deref().unwrap_or(&wt.public_url)
+            } else {
+                &wt.public_url
+            };
+            println!("{url}");
+            Ok(())
+        }
+
+        Commands::Alias {
+            name,
+            port,
+            repo,
+            no_spoof,
+            no_auto_daemon,
+        } => {
+            let cwd = std::env::current_dir().ok();
+            let discovered_cfg = cwd.as_deref().and_then(WtHostConfig::discover);
+            let detected = cwd.as_deref().and_then(detect_git_context);
+            let resolved_repo = repo
+                .or_else(|| discovered_cfg.as_ref().map(|(_, c)| c.repo.clone()))
+                .or_else(|| detected.as_ref().map(|d| d.repo.clone()));
+            let want_tls = discovered_cfg
+                .as_ref()
+                .and_then(|(_, c)| c.https_port)
+                .is_some();
+
+            if !no_auto_daemon {
+                ensure_daemon_running(&ctrl, resolved_repo.as_deref(), want_tls).await?;
+            }
+
+            let body = RegisterWorktreeRequest {
+                name,
+                repo: resolved_repo,
+                cwd: cwd.map(|p| p.display().to_string()),
+                command: vec![],
+                virtual_port: port,
+                extra_virtual_ports: vec![],
+                real_port: Some(port),
+                idle_timeout_secs: 0,
+                spoof_localhost: if no_spoof { Some(false) } else { None },
+                env: HashMap::new(),
+                start_now: false,
+            };
+            let val =
+                http_request_json("POST", &format!("{ctrl}/api/worktrees"), Some(&body)).await?;
+            let url = val["public_url"].as_str().unwrap_or("");
+            if let Some(https_url) = val["https_url"].as_str() {
+                println!("{url}  ({https_url}) -> 127.0.0.1:{port}");
+            } else {
+                println!("{url} -> 127.0.0.1:{port}");
+            }
+            Ok(())
+        }
+
+        Commands::Wait {
+            worktree,
+            path,
+            status,
+            timeout_ms,
+            no_wake,
+            json,
+        } => {
+            let target_wt = worktree
+                .or_else(|| {
+                    std::env::current_dir()
+                        .ok()
+                        .as_deref()
+                        .and_then(detect_git_context)
+                        .map(|d| d.worktree)
+                })
+                .ok_or_else(|| "specify a worktree name or run inside a git repo".to_string())?;
+            let norm = wt_host::state::normalize_worktree_name(&target_wt);
+            let body = serde_json::json!({
+                "path": path,
+                "expected_status": status,
+                "timeout_ms": timeout_ms,
+                "wake": !no_wake,
+            });
+            let val = http_request_json(
+                "POST",
+                &format!("{ctrl}/api/worktrees/{norm}/wait"),
+                Some(&body),
+            )
+            .await?;
+            let res: ReadinessResult =
+                serde_json::from_value(val.clone()).map_err(|e| format!("parse error: {e}"))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else if res.ready {
+                println!(
+                    "ready: {} ({}ms) — {}",
+                    res.public_url.as_deref().unwrap_or(&res.worktree),
+                    res.elapsed_ms,
+                    res.detail
+                );
+            } else {
+                eprintln!(
+                    "not ready ({:?}, {}ms): {}",
+                    res.phase, res.elapsed_ms, res.detail
+                );
+            }
+            if !res.ready {
+                std::process::exit(1);
+            }
             Ok(())
         }
 
@@ -1217,6 +1439,50 @@ fn parse_port_from_url(url: &str) -> Option<u16> {
     let host_port = rest.split('/').next()?;
     let port_str = host_port.rsplit(':').next()?;
     port_str.parse().ok()
+}
+
+/// Detect the default dev command from `package.json` (`scripts.dev`) + lockfile package manager
+/// so running bare `wt-host` starts the repo's dev server automatically.
+fn detect_default_dev_command(cwd: &std::path::Path) -> Option<Vec<String>> {
+    let pkg_path = cwd.join("package.json");
+    let raw = std::fs::read_to_string(&pkg_path).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let dev_script = parsed.get("scripts")?.get("dev")?.as_str()?;
+    if dev_script.trim().is_empty() {
+        return None;
+    }
+
+    // Walk up briefly to detect lockfile in monorepo root as well.
+    let mut pm = "npm";
+    let mut cur = cwd.to_path_buf();
+    for _ in 0..5 {
+        if cur.join("pnpm-lock.yaml").is_file() {
+            pm = "pnpm";
+            break;
+        }
+        if cur.join("bun.lock").is_file() || cur.join("bun.lockb").is_file() {
+            pm = "bun";
+            break;
+        }
+        if cur.join("yarn.lock").is_file() {
+            pm = "yarn";
+            break;
+        }
+        if cur.join("package-lock.json").is_file() {
+            pm = "npm";
+            break;
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+
+    Some(match pm {
+        "pnpm" => vec!["pnpm".into(), "dev".into()],
+        "bun" => vec!["bun".into(), "run".into(), "dev".into()],
+        "yarn" => vec!["yarn".into(), "dev".into()],
+        _ => vec!["npm".into(), "run".into(), "dev".into()],
+    })
 }
 
 async fn wait_for_shutdown_signal() {

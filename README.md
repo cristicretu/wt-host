@@ -16,7 +16,9 @@ npx wt-host setup
 # 2. Optional: generate wt-host.toml at your repo root (auto-detects repo & ports)
 npx wt-host init
 
-# 3. Inside any git worktree, run your normal dev command:
+# 3. Inside any git worktree, run your dev server (zero args auto-runs package.json `dev`):
+npx wt-host
+# or pass any command explicitly:
 npx wt-host run -- pnpm dev
 # -> http://<branch>.myapp.localhost:3000 | https://<branch>.myapp.localhost:3443
 ```
@@ -37,11 +39,14 @@ curl -fsSL https://raw.githubusercontent.com/cristicretu/wt-host/main/scripts/in
 cargo install --path .
 ```
 
-Check machine and workspace health anytime:
+Check machine and workspace health, grab URLs, alias external ports, or wait for readiness:
 
 ```bash
 wt-host doctor
 wt-host ls
+wt-host get --https
+wt-host alias api 8080
+wt-host wait --path / --status 200
 wt-host open --https
 ```
 
@@ -56,11 +61,12 @@ wt-host open --https
    - Rewrites loopback `connect(:3000)` inside that worktree's process tree to `:41001`, so SSR calls like `fetch("http://localhost:3000/api/...")` stay isolated inside their own worktree.
    - Preserves interposition across macOS SIP-protected shells (`/bin/sh`, `/usr/bin/env`) via `wt-trampoline` (PATH wrapper) and `wt_node_guard.cjs` (`NODE_OPTIONS` fallback for absolute-path `node` invocations).
    - Supports multi-port virtualization via `WT_PORT_MAP="3000=41001,42069=41002"` (e.g. Vite `:3000` + TanStack devtools `:42069`).
+   - Automatically sets `NODE_EXTRA_CA_CERTS` (merging with any existing CA bundle) so Node SSR `fetch("https://...")` trusts the local CA, and `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS` so Vite 6-8 accepts `.localhost` / custom `--tld` hosts without config edits.
 
 2. **HTTP/1.1 + HTTPS/HTTP2 Reverse Proxy & OAuth Callback Router (`src/proxy.rs`, `src/tls.rs`, `src/oauth.rs`)**
    - Listens on `127.0.0.1:3000` + `[::1]:3000` (HTTP) and optionally `:3443` (HTTPS with ALPN `h2` + dynamic SNI leaf certs signed by `~/.wt-host/certs/ca-cert.pem`).
-   - Routes `<branch>.<repo>.localhost` (RFC 6761 native browser resolution, zero `/etc/hosts` edits) to each worktree's private IPv4 or IPv6 loopback port.
-   - Aligns `Host`, `Origin`, `Referer`, `X-Forwarded-Host`, and `X-Forwarded-Proto`, rewrites `Location` and `Access-Control-Allow-Origin`, and proxies WebSocket upgrades (`ws://` / `wss://` HMR) bidirectionally.
+   - Routes `<branch>.<repo>.localhost` (RFC 6761 native browser resolution, zero `/etc/hosts` edits) — or any custom `--tld` (e.g. `--tld local.company.dev` for Sign in with Apple) — to each worktree's private IPv4 or IPv6 loopback port.
+   - Aligns `Host`, `Origin`, `Referer`, `X-Forwarded-Host`, and `X-Forwarded-Proto`, prevents self-proxy loops (`X-WT-Host-Hops` -> `508 Loop Detected`), rewrites `Location` and `Access-Control-Allow-Origin`, renders an interactive dark/light route directory with search and path/query carry-over on unknown hosts, and proxies WebSocket upgrades (`ws://` / `wss://` HMR) bidirectionally.
    - **OAuth callback router:** Captures outbound 3xx redirects whose `redirect_uri` targets `http://localhost:3000/...` (Better Auth `/api/better-auth/callback/*`, NextAuth `/api/auth/callback/*`, etc.), routes the bare `localhost:3000` callback back to the initiating worktree with its server-side state cookie injected, syncs the resulting session cookies, and redirects back to `<branch>.<repo>.localhost`.
 
 3. **Authoritative Cookie-Sharing Graph (`src/cookie_graph.rs`)**
@@ -113,7 +119,7 @@ extra_virtual_ports = [42069]
 
 ## AI Agent Integration (1 Shared Daemon for 50 Agents)
 
-- **Shared Streamable HTTP MCP (`http://127.0.0.1:47300/mcp`):** One `wt-host daemon` process serves all 50 agents concurrently (zero per-agent MCP subprocesses, JSON-RPC batch support, 10 native tools: `wt_status`, `wt_worktree_info`, `wt_register`, `wt_remove`, `wt_wake`, `wt_sleep`, `wt_logs`, `wt_cookie_group`, `wt_cookie_link`, `wt_cookie_isolate`). `wt-host setup` auto-wires Claude Code and Cursor when installed; for any other MCP client:
+- **Shared Streamable HTTP MCP (`http://127.0.0.1:47300/mcp`):** One `wt-host daemon` process serves all 50 agents concurrently (zero per-agent MCP subprocesses, JSON-RPC batch support, 11 native tools including `wt_wait_ready`, plus Skills over MCP via `resources/list` + `resources/read` at `skill://wt-host/SKILL.md`). `wt-host setup` auto-wires Claude Code and Cursor when installed; for any other MCP client:
 
 ```json
 {

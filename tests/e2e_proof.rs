@@ -1314,7 +1314,7 @@ async fn proof_gate_8_mcp_server_config_discovery_and_doctor() {
     )
     .await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
 
     // Register a real Node server via MCP `wt_register`
     let reg = rpc(
@@ -1431,7 +1431,7 @@ async fn proof_gate_8_mcp_server_config_discovery_and_doctor() {
     assert_eq!(batch_resp.status(), 200);
     let batch_json: serde_json::Value = batch_resp.json().await.unwrap();
     assert_eq!(batch_json.as_array().unwrap().len(), 2);
-    assert_eq!(batch_json[0]["result"]["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(batch_json[0]["result"]["tools"].as_array().unwrap().len(), 11);
     assert_eq!(batch_json[1]["result"]["isError"], false);
 
     // Notification returns 202 Accepted
@@ -1465,6 +1465,344 @@ async fn proof_gate_8_mcp_server_config_discovery_and_doctor() {
     let _ = mcp.wait().await;
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp_repo);
+}
+
+/// Proof Gate 9:
+/// Portless-inspired DX & reliability upgrades:
+/// 1) Child env injects `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS` + `NODE_EXTRA_CA_CERTS` (incl. merged bundle)
+/// 2) Proxy loop detection (`X-WT-Host-Hops >= 5` -> `508 Loop Detected`)
+/// 3) Interactive HTML directory page on bare localhost & unknown-host 404 (with search + path/query carry-over)
+/// 4) Readiness state machine (`wt_wait_ready` MCP tool + `/api/worktrees/<name>/wait` + `wt-host wait`)
+/// 5) Skills over MCP (`resources/list` + `resources/read` for `skill://wt-host/SKILL.md`)
+/// 6) Custom `--tld` routing + dynamic SNI TLS leaf cert (`wt-a.anara.local.example.dev`)
+/// 7) CLI plumbing: `wt-host alias`, `wt-host get`, `wt-host wait`
+#[tokio::test]
+async fn proof_gate_9_portless_dx_features() {
+    let bin = env!("CARGO_BIN_EXE_wt-host");
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "wt-host-pg9-{}-{}",
+        std::process::id(),
+        HARNESS_PORT_BASE.fetch_add(200, Ordering::Relaxed)
+    ));
+    let cert_dir = tmp_dir.join("certs");
+    let runtime_dir = tmp_dir.join("runtime");
+    std::fs::create_dir_all(&cert_dir).unwrap();
+    let ca = wt_host::tls::LocalCa::load_or_create(&cert_dir).unwrap();
+
+    // 1) Verify child env: __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS + merged NODE_EXTRA_CA_CERTS
+    let shim = wt_host::shim::ShimAssets::materialize(&runtime_dir).unwrap();
+    let existing_ca = tmp_dir.join("corp-ca.pem");
+    std::fs::write(&existing_ca, "-----BEGIN CERTIFICATE-----\nCORP\n-----END CERTIFICATE-----\n")
+        .unwrap();
+    let mut extra = HashMap::new();
+    extra.insert(
+        "NODE_EXTRA_CA_CERTS".to_string(),
+        existing_ca.to_string_lossy().to_string(),
+    );
+    extra.insert(
+        "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS".to_string(),
+        ".existing.test".to_string(),
+    );
+    let env = shim.build_child_env(
+        &[(3000, 41001)],
+        3000,
+        41001,
+        "feat-a",
+        "anara",
+        "http://feat-a.anara.local.example.dev:3000",
+        "http://127.0.0.1:47300",
+        &[],
+        &extra,
+        "local.example.dev",
+        Some(&ca.ca_cert_path),
+    );
+    assert_eq!(
+        env["__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS"],
+        ".existing.test,.localhost,.local.example.dev"
+    );
+    let merged_ca = std::fs::read_to_string(&env["NODE_EXTRA_CA_CERTS"]).unwrap();
+    assert!(merged_ca.contains("CORP"), "merged CA must retain existing CA");
+    assert!(
+        merged_ca.contains(&ca.ca_cert_pem),
+        "merged CA must append wt-host CA"
+    );
+
+    // Start a custom-TLD + HTTPS daemon
+    let http_l = bind_proxy_listener(0).await.unwrap();
+    let http_port = http_l.local_addr().unwrap().port();
+    let https_l = bind_proxy_listener(0).await.unwrap();
+    let https_port = https_l.local_addr().unwrap().port();
+    let ctrl_l = bind_control_listener(0).await.unwrap();
+    let ctrl_port = ctrl_l.local_addr().unwrap().port();
+    let range_start = HARNESS_PORT_BASE.fetch_add(200, Ordering::Relaxed);
+
+    let acceptor = wt_host::tls::build_tls_acceptor(Arc::clone(&ca), "anara").unwrap();
+    let cfg = WtHostConfig {
+        repo: "anara".to_string(),
+        tld: "local.example.dev".to_string(),
+        proxy_port: http_port,
+        https_port: Some(https_port),
+        control_port: ctrl_port,
+        port_range_start: range_start,
+        spoof_localhost: true,
+        persist: false,
+        cert_dir: Some(cert_dir.display().to_string()),
+        ..Default::default()
+    };
+    let state = DaemonState::from_config(cfg, Some(runtime_dir.clone())).unwrap();
+    let proxy = ProxyServer::new(Arc::clone(&state));
+    let p_http = tokio::spawn({
+        let p = Arc::clone(&proxy);
+        async move {
+            let _ = p.serve(http_l).await;
+        }
+    });
+    let p_https = tokio::spawn({
+        let p = Arc::clone(&proxy);
+        async move {
+            let _ = p.serve_tls(https_l, acceptor).await;
+        }
+    });
+    let c_task = tokio::spawn({
+        let s = Arc::clone(&state);
+        async move {
+            let _ = serve_control_api(s, ctrl_l).await;
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let ctrl_url = format!("http://127.0.0.1:{ctrl_port}");
+    let node_script = TestHarness::script_path("node_server.mjs");
+
+    // Register 6 routes (>5 so directory filter script activates!) with 1 live Node server
+    let mut env_a = HashMap::new();
+    env_a.insert("TEST_WT_NAME".to_string(), "wt-a".to_string());
+    env_a.insert("TEST_VIRTUAL_PORT".to_string(), "3000".to_string());
+    state
+        .register_worktree(RegisterWorktreeRequest {
+            name: "wt-a".into(),
+            repo: Some("anara".into()),
+            cwd: None,
+            command: vec!["node".into(), node_script],
+            virtual_port: 3000,
+            extra_virtual_ports: vec![],
+            real_port: None,
+            idle_timeout_secs: 0,
+            spoof_localhost: Some(true),
+            env: env_a,
+            start_now: true,
+        })
+        .await
+        .unwrap();
+    for i in 1..=5 {
+        state
+            .register_worktree(RegisterWorktreeRequest {
+                name: format!("stub-{i}"),
+                repo: Some("anara".into()),
+                cwd: None,
+                command: vec![],
+                virtual_port: 3000,
+                extra_virtual_ports: vec![],
+                real_port: None,
+                idle_timeout_secs: 0,
+                spoof_localhost: Some(true),
+                env: HashMap::new(),
+                start_now: false,
+            })
+            .await
+            .unwrap();
+    }
+
+    // 2) Loop detection: X-WT-Host-Hops: 5 -> 508 Loop Detected
+    let loop_resp = client
+        .get(format!("http://127.0.0.1:{http_port}/whoami"))
+        .header("Host", format!("wt-a.anara.local.example.dev:{http_port}"))
+        .header("X-WT-Host-Hops", "5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(loop_resp.status(), 508);
+
+    // 3) Interactive HTML 404 directory page with search filter + path/query carry-over
+    let html_404 = client
+        .get(format!("http://127.0.0.1:{http_port}/settings?tab=billing"))
+        .header("Host", format!("nope.anara.local.example.dev:{http_port}"))
+        .header("Accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_404.status(), 404);
+    let body_404 = html_404.text().await.unwrap();
+    assert!(body_404.contains("Route not found"));
+    assert!(
+        body_404.contains(&format!(
+            "http://wt-a.anara.local.example.dev:{http_port}/settings?tab=billing"
+        )),
+        "404 directory links must carry path & query string"
+    );
+    assert!(
+        body_404.contains("id=\"q\""),
+        "directory page must include filter input when >5 routes exist"
+    );
+
+    // 4) Custom TLD HTTPS + HTTP/2 SNI cert validation
+    let ca_cert = reqwest::Certificate::from_pem(ca.ca_cert_pem.as_bytes()).unwrap();
+    let https_client = reqwest::Client::builder()
+        .add_root_certificate(ca_cert)
+        .resolve(
+            "wt-a.anara.local.example.dev",
+            std::net::SocketAddr::from(([127, 0, 0, 1], https_port)),
+        )
+        .build()
+        .unwrap();
+    let tld_resp: serde_json::Value = https_client
+        .get(format!("https://wt-a.anara.local.example.dev:{https_port}/whoami"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tld_resp["wt"], "wt-a");
+
+    // 5) MCP `resources/list` + `resources/read` (Skills over MCP) & `wt_wait_ready`
+    let mcp_url = format!("{ctrl_url}/mcp");
+    let res_list: serde_json::Value = client
+        .post(&mcp_url)
+        .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "resources/list" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        res_list["result"]["resources"][0]["uri"],
+        "skill://wt-host/SKILL.md"
+    );
+
+    let res_read: serde_json::Value = client
+        .post(&mcp_url)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "resources/read",
+            "params": { "uri": "skill://wt-host/SKILL.md" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let skill_text = res_read["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(skill_text.contains("wt_wait_ready"));
+
+    let wait_ok: serde_json::Value = client
+        .post(&mcp_url)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "wt_wait_ready",
+                "arguments": { "worktree": "wt-a", "path": "/whoami", "expected_status": 200, "timeout_ms": 5000 }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wait_ok["result"]["isError"], false);
+    let wait_payload: serde_json::Value =
+        serde_json::from_str(wait_ok["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(wait_payload["ready"], true);
+    assert_eq!(wait_payload["phase"], "ready");
+    assert_eq!(wait_payload["http_status"], 200);
+
+    let wait_missing: serde_json::Value = client
+        .post(&mcp_url)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "wt_wait_ready",
+                "arguments": { "worktree": "does-not-exist", "timeout_ms": 120 }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let miss_payload: serde_json::Value =
+        serde_json::from_str(wait_missing["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(miss_payload["ready"], false);
+    assert_eq!(miss_payload["timed_out"], true);
+    assert_eq!(miss_payload["phase"], "waiting_for_route");
+
+    // 6) CLI `wt-host alias`, `wt-host get`, `wt-host wait`
+    let wt_a_port = state.get_worktree("wt-a").await.unwrap().real_port;
+    let alias_out = tokio::process::Command::new(bin)
+        .args([
+            "--control",
+            &ctrl_url,
+            "alias",
+            "api-alias",
+            &wt_a_port.to_string(),
+            "--repo",
+            "anara",
+            "--no-auto-daemon",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        alias_out.status.success(),
+        "alias failed: {}",
+        String::from_utf8_lossy(&alias_out.stderr)
+    );
+
+    let get_out = tokio::process::Command::new(bin)
+        .args(["--control", &ctrl_url, "get", "api-alias"])
+        .output()
+        .await
+        .unwrap();
+    assert!(get_out.status.success());
+    assert_eq!(
+        String::from_utf8(get_out.stdout).unwrap().trim(),
+        format!("http://api-alias.anara.local.example.dev:{http_port}")
+    );
+
+    let wait_cli = tokio::process::Command::new(bin)
+        .args([
+            "--control",
+            &ctrl_url,
+            "wait",
+            "api-alias",
+            "--path",
+            "/whoami",
+            "--status",
+            "200",
+            "--json",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(wait_cli.status.success());
+    let wait_cli_json: serde_json::Value = serde_json::from_slice(&wait_cli.stdout).unwrap();
+    assert_eq!(wait_cli_json["ready"], true);
+
+    state.shutdown_all().await;
+    p_http.abort();
+    p_https.abort();
+    c_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 

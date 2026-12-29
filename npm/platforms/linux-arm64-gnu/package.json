@@ -1,15 +1,26 @@
 {
   "name": "wt-host-linux-arm64-gnu",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Prebuilt Linux arm64 (glibc) binary for wt-host",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/cristicretu/wt-host.git"
   },
-  "publishConfig": { "access": "public" },
-  "os": ["linux"],
-  "cpu": ["arm64"],
-  "libc": ["glibc"],
-  "files": ["bin/", "LICENSE"]
+  "publishConfig": {
+    "access": "public"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "files": [
+    "bin/",
+    "LICENSE"
+  ]
 }

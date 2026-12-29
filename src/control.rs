@@ -1,6 +1,6 @@
 use crate::cookie_graph::CookieFilter;
 use crate::mcp::handle_mcp_in_process;
-use crate::state::{DaemonState, RegisterWorktreeRequest};
+use crate::state::{DaemonState, RegisterWorktreeRequest, WaitReadyOptions};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -52,6 +52,18 @@ struct CookieUnlinkReq {
     to: String,
     #[serde(default = "default_true")]
     bidirectional: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WaitBodyReq {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    expected_status: Option<u16>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    wake: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -220,6 +232,33 @@ async fn handle_control(state: Arc<DaemonState>, req: Request<Incoming>) -> Resp
             let name = &p["/api/worktrees/".len()..];
             let removed = state.remove_worktree(name).await;
             json_ok(&serde_json::json!({ "removed": removed }))
+        }
+        (Method::POST, p) if p.starts_with("/api/worktrees/") && p.ends_with("/wait") => {
+            let name = p["/api/worktrees/".len()..p.len() - "/wait".len()].to_string();
+            let raw = req
+                .into_body()
+                .collect()
+                .await
+                .map(|c| c.to_bytes())
+                .unwrap_or_default();
+            let body: WaitBodyReq = if raw.is_empty() {
+                WaitBodyReq::default()
+            } else {
+                match serde_json::from_slice(&raw) {
+                    Ok(v) => v,
+                    Err(e) => return json_err(StatusCode::BAD_REQUEST, &format!("invalid JSON: {e}")),
+                }
+            };
+            let res = state
+                .wait_ready(WaitReadyOptions {
+                    worktree: name,
+                    path: body.path,
+                    expected_status: body.expected_status,
+                    timeout_ms: body.timeout_ms.unwrap_or(30_000),
+                    wake: body.wake.unwrap_or(true),
+                })
+                .await;
+            json_ok(&res)
         }
         (Method::POST, p) if p.starts_with("/api/worktrees/") && p.ends_with("/wake") => {
             let name = &p["/api/worktrees/".len()..p.len() - "/wake".len()];

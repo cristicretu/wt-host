@@ -1,4 +1,4 @@
-use crate::config::WtHostConfig;
+use crate::config::{normalize_tld, WtHostConfig};
 use crate::cookie_graph::{
     BorrowedCookieGraphSnapshot, CookieFilter, CookieGraph, CookieGraphSnapshot, WorktreeJarView,
 };
@@ -7,6 +7,7 @@ use crate::persist::{
     default_state_path, load_state, save_state_atomic, PersistedState, PersistedWorktree,
 };
 use crate::shim::ShimAssets;
+use crate::tls::default_cert_dir;
 use http::header::HeaderValue;
 use http::uri::Authority;
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify, RwLock};
@@ -126,6 +127,7 @@ pub struct DaemonMetricsSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusResponse {
     pub repo: String,
+    pub tld: String,
     pub proxy_port: u16,
     pub https_port: Option<u16>,
     pub control_port: u16,
@@ -136,6 +138,51 @@ pub struct StatusResponse {
     pub worktrees: Vec<WorktreeSnapshot>,
     pub cookies: CookieGraphSnapshot,
     pub pending_oauth: Vec<PendingOAuthSummary>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadinessPhase {
+    WaitingForRoute,
+    WaitingForListener,
+    WaitingForHttp,
+    Ready,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaitReadyOptions {
+    pub worktree: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub expected_status: Option<u16>,
+    #[serde(default = "default_wait_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_true_opt")]
+    pub wake: bool,
+}
+
+fn default_wait_timeout_ms() -> u64 {
+    30_000
+}
+
+fn default_true_opt() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadinessResult {
+    pub ready: bool,
+    pub phase: ReadinessPhase,
+    pub worktree: String,
+    pub host: Option<String>,
+    pub public_url: Option<String>,
+    pub https_url: Option<String>,
+    pub status: Option<WorktreeStatus>,
+    pub http_status: Option<u16>,
+    pub elapsed_ms: u64,
+    pub timed_out: bool,
+    pub detail: String,
 }
 
 pub struct WorktreeEntry {
@@ -256,10 +303,13 @@ impl Default for DaemonMetrics {
 
 pub struct DaemonState {
     pub repo: String,
+    pub tld: String,
+    pub tld_dot_suffix: String,
     pub proxy_port: u16,
     pub https_port: Option<u16>,
     pub control_port: u16,
     pub control_url_str: String,
+    pub ca_cert_path: PathBuf,
     pub spoof_localhost_default: bool,
     pub wake_timeout: Duration,
     pub default_worktree: RwLock<Option<String>>,
@@ -389,13 +439,24 @@ impl DaemonState {
 
         let control_url_str = format!("http://127.0.0.1:{}", cfg.control_port);
         let state_file_str = state_path.as_ref().map(|p| p.display().to_string());
+        let tld = normalize_tld(&cfg.tld);
+        let tld_dot_suffix = format!(".{tld}");
+        let ca_cert_path = cfg
+            .cert_dir
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(default_cert_dir)
+            .join("ca-cert.pem");
 
         let state = Arc::new(Self {
             repo: cfg.repo,
+            tld,
+            tld_dot_suffix,
             proxy_port: cfg.proxy_port,
             https_port: cfg.https_port,
             control_port: cfg.control_port,
             control_url_str,
+            ca_cert_path,
             spoof_localhost_default: cfg.spoof_localhost,
             wake_timeout: Duration::from_millis(cfg.wake_timeout_ms),
             default_worktree: RwLock::new(cfg.default_worktree),
@@ -623,7 +684,7 @@ impl DaemonState {
             WorktreeStatus::Sleeping
         };
 
-        let host_str = format!("{name}.{repo}.localhost");
+        let host_str = format!("{name}.{repo}.{}", self.tld);
         let public_origin_str = if self.proxy_port == 80 {
             format!("http://{host_str}")
         } else {
@@ -761,8 +822,11 @@ impl DaemonState {
             return Some(Arc::clone(entry));
         }
 
-        // 2. Short `<name>.localhost` or `<branch>.<any-repo>.localhost` O(1) lookup
-        if let Some(prefix) = host_lower.strip_suffix(".localhost") {
+        // 2. Short `<name>.<tld>` or `<branch>.<any-repo>.<tld>` O(1) lookup
+        let prefix = host_lower
+            .strip_suffix(self.tld_dot_suffix.as_str())
+            .or_else(|| host_lower.strip_suffix(".localhost"));
+        if let Some(prefix) = prefix {
             if let Some(entry) = table.by_name.get(prefix) {
                 return Some(Arc::clone(entry));
             }
@@ -829,6 +893,7 @@ impl DaemonState {
         entry.set_status(WorktreeStatus::Waking);
 
         let cookie_peers = self.cookie_graph.read().await.peers_for(&entry.name);
+        let ca_opt = self.ca_cert_path.is_file().then_some(self.ca_cert_path.as_path());
         let child_env = self.shim.build_child_env(
             &entry.port_map,
             entry.virtual_port,
@@ -839,6 +904,8 @@ impl DaemonState {
             &self.control_url(),
             &cookie_peers,
             &entry.env,
+            &self.tld,
+            ca_opt,
         );
 
         let mut cmd = Command::new(&entry.command[0]);
@@ -1118,6 +1185,7 @@ impl DaemonState {
         #[derive(Serialize)]
         struct BorrowedStatus<'a> {
             repo: &'a str,
+            tld: &'a str,
             proxy_port: u16,
             https_port: Option<u16>,
             control_port: u16,
@@ -1167,6 +1235,7 @@ impl DaemonState {
 
         let borrowed = BorrowedStatus {
             repo: &self.repo,
+            tld: &self.tld,
             proxy_port: self.proxy_port,
             https_port: self.https_port,
             control_port: self.control_port,
@@ -1203,6 +1272,7 @@ impl DaemonState {
         let pending_oauth = self.oauth_router.lock().await.summaries();
         StatusResponse {
             repo: self.repo.clone(),
+            tld: self.tld.clone(),
             proxy_port: self.proxy_port,
             https_port: self.https_port,
             control_port: self.control_port,
@@ -1221,6 +1291,179 @@ impl DaemonState {
             pending_oauth,
         }
     }
+
+    /// Explicit readiness state machine for AI agents and scripts:
+    /// `waiting_for_route` -> `waiting_for_listener` -> `waiting_for_http` -> `ready`.
+    pub async fn wait_ready(self: &Arc<Self>, opts: WaitReadyOptions) -> ReadinessResult {
+        let started = tokio::time::Instant::now();
+        let timeout = Duration::from_millis(opts.timeout_ms.max(1));
+        let deadline = started + timeout;
+        let normalized = normalize_worktree_name(&opts.worktree);
+        let want_http = opts.path.is_some() || opts.expected_status.is_some();
+        let probe_path = opts
+            .path
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("/");
+
+        let mut last_phase;
+        let mut last_http_status: Option<u16> = None;
+        let mut last_detail;
+        let mut woke_attempted = false;
+
+        loop {
+            let entry_opt = self.get_worktree(&normalized).await;
+            if let Some(entry) = entry_opt {
+                if opts.wake
+                    && !woke_attempted
+                    && !entry.command.is_empty()
+                    && entry.status_fast() == WorktreeStatus::Sleeping
+                {
+                    woke_attempted = true;
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if !rem.is_zero() {
+                        let _ = tokio::time::timeout(rem, self.ensure_awake(&entry)).await;
+                    }
+                }
+
+                last_phase = ReadinessPhase::WaitingForListener;
+                match connect_loopback(entry.real_port).await {
+                    Ok(mut stream) => {
+                        if !want_http {
+                            return ReadinessResult {
+                                ready: true,
+                                phase: ReadinessPhase::Ready,
+                                worktree: entry.name.clone(),
+                                host: Some(entry.host_str.clone()),
+                                public_url: Some(entry.public_origin_str.clone()),
+                                https_url: entry.https_origin_str.clone(),
+                                status: Some(entry.status_fast()),
+                                http_status: None,
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                                timed_out: false,
+                                detail: format!("{} is listening on :{}", entry.public_origin_str, entry.real_port),
+                            };
+                        }
+
+                        last_phase = ReadinessPhase::WaitingForHttp;
+                        let probe_rem = deadline
+                            .saturating_duration_since(tokio::time::Instant::now())
+                            .min(Duration::from_secs(2));
+                        match probe_http_status(&mut stream, entry.virtual_port, probe_path, probe_rem).await {
+                            Ok(code) => {
+                                last_http_status = Some(code);
+                                let ok = match opts.expected_status {
+                                    Some(exp) => code == exp,
+                                    None => code < 500,
+                                };
+                                if ok {
+                                    return ReadinessResult {
+                                        ready: true,
+                                        phase: ReadinessPhase::Ready,
+                                        worktree: entry.name.clone(),
+                                        host: Some(entry.host_str.clone()),
+                                        public_url: Some(entry.public_origin_str.clone()),
+                                        https_url: entry.https_origin_str.clone(),
+                                        status: Some(entry.status_fast()),
+                                        http_status: Some(code),
+                                        elapsed_ms: started.elapsed().as_millis() as u64,
+                                        timed_out: false,
+                                        detail: format!("HTTP {code} on {}{probe_path}", entry.public_origin_str),
+                                    };
+                                }
+                                last_detail = format!("HTTP {code} on {probe_path} (waiting for expected status)");
+                            }
+                            Err(e) => {
+                                last_detail = format!("HTTP probe failed on {probe_path}: {e}");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        last_detail = format!("waiting for listener on 127.0.0.1:{}: {e}", entry.real_port);
+                    }
+                }
+
+                if tokio::time::Instant::now() >= deadline {
+                    return ReadinessResult {
+                        ready: false,
+                        phase: last_phase,
+                        worktree: entry.name.clone(),
+                        host: Some(entry.host_str.clone()),
+                        public_url: Some(entry.public_origin_str.clone()),
+                        https_url: entry.https_origin_str.clone(),
+                        status: Some(entry.status_fast()),
+                        http_status: last_http_status,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        timed_out: true,
+                        detail: last_detail,
+                    };
+                }
+            } else {
+                last_phase = ReadinessPhase::WaitingForRoute;
+                last_detail = format!("waiting for worktree '{normalized}' to be registered");
+                if tokio::time::Instant::now() >= deadline {
+                    return ReadinessResult {
+                        ready: false,
+                        phase: last_phase,
+                        worktree: normalized,
+                        host: None,
+                        public_url: None,
+                        https_url: None,
+                        status: None,
+                        http_status: None,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        timed_out: true,
+                        detail: last_detail,
+                    };
+                }
+            }
+
+            let sleep_ms = if last_phase == ReadinessPhase::WaitingForHttp { 100 } else { 50 };
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                continue;
+            }
+            tokio::time::sleep(rem.min(Duration::from_millis(sleep_ms))).await;
+        }
+    }
+}
+
+async fn probe_http_status(
+    stream: &mut TcpStream,
+    virtual_port: u16,
+    path: &str,
+    timeout: Duration,
+) -> Result<u16, String> {
+    let clean_path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let req = format!(
+        "GET {clean_path} HTTP/1.1\r\nHost: localhost:{virtual_port}\r\nConnection: close\r\nUser-Agent: wt-host-probe\r\n\r\n"
+    );
+    tokio::time::timeout(timeout, async {
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut buf = [0u8; 256];
+        let n = stream.read(&mut buf).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("empty HTTP response".to_string());
+        }
+        let line = std::str::from_utf8(&buf[..n])
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("");
+        let code_str = line.split_whitespace().nth(1).unwrap_or("");
+        code_str
+            .parse::<u16>()
+            .map_err(|_| format!("invalid HTTP status line: {line:?}"))
+    })
+    .await
+    .map_err(|_| "HTTP probe timed out".to_string())?
 }
 
 /// Normalize a branch or worktree name into a valid RFC 1035 DNS label (<= 63 chars).

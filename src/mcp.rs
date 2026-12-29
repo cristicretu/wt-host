@@ -1,7 +1,7 @@
 use crate::config::WtHostConfig;
 use crate::cookie_graph::CookieFilter;
 use crate::git::detect_git_context;
-use crate::state::{DaemonState, RegisterWorktreeRequest};
+use crate::state::{DaemonState, RegisterWorktreeRequest, WaitReadyOptions};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -17,12 +17,30 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+pub const SKILL_RESOURCE_URI: &str = "skill://wt-host/SKILL.md";
+const EMBEDDED_SKILL_MD: &str = include_str!("../SKILL.md");
 
 static TOOLS_ARRAY_JSON: OnceLock<String> = OnceLock::new();
+static RESOURCES_ARRAY_JSON: OnceLock<String> = OnceLock::new();
 
 fn tools_array_json() -> &'static str {
     TOOLS_ARRAY_JSON.get_or_init(|| {
         serde_json::to_string(&tool_definitions()).expect("serialize static MCP tools")
+    })
+}
+
+fn resources_array_json() -> &'static str {
+    RESOURCES_ARRAY_JSON.get_or_init(|| {
+        serde_json::to_string(&json!([
+            {
+                "uri": SKILL_RESOURCE_URI,
+                "name": "wt-host",
+                "title": "wt-host Agent Skill",
+                "description": "Instructions for running zero-collision localhost:3000 dev servers, waiting for readiness, HTTPS/HTTP2, and cookie-sharing graphs across git worktrees.",
+                "mimeType": "text/markdown"
+            }
+        ]))
+        .expect("serialize static MCP resources")
     })
 }
 
@@ -49,6 +67,12 @@ struct BorrowedToolCallParams<'a> {
 struct BorrowedWorktreeInfoArgs<'a> {
     #[serde(borrow)]
     cwd: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct BorrowedResourceReadParams<'a> {
+    #[serde(borrow)]
+    uri: &'a str,
 }
 
 /// Single-pass `std::io::Write` adapter that JSON-string-escapes bytes directly into the outer
@@ -105,9 +129,50 @@ fn write_initialize_bytes(out: &mut Vec<u8>, id_raw: &str) {
     out.extend_from_slice(id_raw.as_bytes());
     out.extend_from_slice(br#","result":{"protocolVersion":""#);
     out.extend_from_slice(MCP_PROTOCOL_VERSION.as_bytes());
-    out.extend_from_slice(br#"","capabilities":{"tools":{}},"serverInfo":{"name":"wt-host","version":""#);
+    out.extend_from_slice(br#"","capabilities":{"tools":{},"resources":{}},"serverInfo":{"name":"wt-host","version":""#);
     out.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
     out.extend_from_slice(br#""}}}"#);
+}
+
+#[inline]
+fn write_resources_list_bytes(out: &mut Vec<u8>, id_raw: &str) {
+    let res = resources_array_json();
+    out.reserve(id_raw.len() + res.len() + 64);
+    out.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+    out.extend_from_slice(id_raw.as_bytes());
+    out.extend_from_slice(br#","result":{"resources":"#);
+    out.extend_from_slice(res.as_bytes());
+    out.extend_from_slice(br#"}}"#);
+}
+
+fn write_resources_read_bytes(out: &mut Vec<u8>, id_raw: &str, params_raw: Option<&RawValue>) {
+    let uri = params_raw
+        .and_then(|r| serde_json::from_str::<BorrowedResourceReadParams<'_>>(r.get()).ok())
+        .map(|p| p.uri);
+    match uri {
+        Some(u) if u == SKILL_RESOURCE_URI || u == "skill://wt-host" => {
+            out.reserve(id_raw.len() + EMBEDDED_SKILL_MD.len() + 256);
+            out.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+            out.extend_from_slice(id_raw.as_bytes());
+            out.extend_from_slice(br#","result":{"contents":[{"uri":""#);
+            out.extend_from_slice(SKILL_RESOURCE_URI.as_bytes());
+            out.extend_from_slice(br#"","mimeType":"text/markdown","text":""#);
+            let _ = JsonEscapedWriter(out).write_all(EMBEDDED_SKILL_MD.as_bytes());
+            out.extend_from_slice(br#""}]}}"#);
+        }
+        Some(other) => {
+            out.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+            out.extend_from_slice(id_raw.as_bytes());
+            out.extend_from_slice(br#","error":{"code":-32002,"message":"resource not found: "#);
+            let _ = JsonEscapedWriter(out).write_all(other.as_bytes());
+            out.extend_from_slice(br#""}}"#);
+        }
+        None => {
+            out.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+            out.extend_from_slice(id_raw.as_bytes());
+            out.extend_from_slice(br#","error":{"code":-32602,"message":"missing resource uri"}}"#);
+        }
+    }
 }
 
 #[inline]
@@ -240,6 +305,14 @@ async fn handle_single_raw_in_process(
             write_tools_list_bytes(out, id_raw);
             true
         }
+        "resources/list" => {
+            write_resources_list_bytes(out, id_raw);
+            true
+        }
+        "resources/read" => {
+            write_resources_read_bytes(out, id_raw, req.params);
+            true
+        }
         "tools/call" => {
             let Some(params_raw) = req.params else {
                 write_tool_err(out, id_raw, "missing params");
@@ -357,6 +430,31 @@ async fn dispatch_tool_streaming(
         },
         "wt_remove" => match req_str(&args, "worktree") {
             Ok(wt) => Ok(json!({ "removed": state.remove_worktree(wt).await })),
+            Err(e) => Err(e),
+        },
+        "wt_wait_ready" => match req_str(&args, "worktree") {
+            Ok(wt) => {
+                let path = args.get("path").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let expected_status = args
+                    .get("expected_status")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u16);
+                let timeout_ms = args
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30_000);
+                let wake = args.get("wake").and_then(|v| v.as_bool()).unwrap_or(true);
+                let res = state
+                    .wait_ready(WaitReadyOptions {
+                        worktree: wt.to_string(),
+                        path,
+                        expected_status,
+                        timeout_ms,
+                        wake,
+                    })
+                    .await;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }
             Err(e) => Err(e),
         },
         "wt_wake" => match req_str(&args, "worktree") {
@@ -544,6 +642,22 @@ pub async fn run_mcp_stdio(control_url: String) -> Result<(), String> {
                 stdout.flush().await.map_err(|e| e.to_string())?;
                 continue;
             }
+            "resources/list" => {
+                out_buf.clear();
+                write_resources_list_bytes(&mut out_buf, id_raw);
+                out_buf.push(b'\n');
+                stdout.write_all(&out_buf).await.map_err(|e| e.to_string())?;
+                stdout.flush().await.map_err(|e| e.to_string())?;
+                continue;
+            }
+            "resources/read" => {
+                out_buf.clear();
+                write_resources_read_bytes(&mut out_buf, id_raw, req.params);
+                out_buf.push(b'\n');
+                stdout.write_all(&out_buf).await.map_err(|e| e.to_string())?;
+                stdout.flush().await.map_err(|e| e.to_string())?;
+                continue;
+            }
             _ => {}
         }
 
@@ -627,6 +741,21 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["worktree"],
                 "properties": { "worktree": { "type": "string" } }
+            }
+        },
+        {
+            "name": "wt_wait_ready",
+            "description": "Wait for a worktree route to be registered, accepting TCP connections, and optionally returning a healthy HTTP status (eliminates blind sleep loops).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["worktree"],
+                "properties": {
+                    "worktree": { "type": "string" },
+                    "path": { "type": "string", "description": "Optional HTTP path to probe (e.g. \"/\" or \"/api/health\")" },
+                    "expected_status": { "type": "integer", "description": "Optional exact HTTP status code required (defaults to any status < 500 when path is set)" },
+                    "timeout_ms": { "type": "integer", "default": 30000 },
+                    "wake": { "type": "boolean", "default": true, "description": "Automatically wake a sleeping managed worktree while waiting" }
+                }
             }
         },
         {

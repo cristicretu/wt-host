@@ -1,6 +1,6 @@
 {
   "name": "wt-host",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-port-collision localhost:3000 dev server router, HTTPS/HTTP2 proxy, shared MCP server, and cookie-sharing graph for git worktrees",
   "license": "MIT",
   "type": "module",
@@ -45,10 +45,10 @@
     "x64"
   ],
   "optionalDependencies": {
-    "wt-host-darwin-arm64": "0.1.0",
-    "wt-host-darwin-x64": "0.1.0",
-    "wt-host-linux-x64-gnu": "0.1.0",
-    "wt-host-linux-arm64-gnu": "0.1.0"
+    "wt-host-darwin-arm64": "0.1.1",
+    "wt-host-darwin-x64": "0.1.1",
+    "wt-host-linux-x64-gnu": "0.1.1",
+    "wt-host-linux-arm64-gnu": "0.1.1"
   },
   "keywords": [
     "git-worktree",

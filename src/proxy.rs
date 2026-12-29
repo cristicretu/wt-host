@@ -1,8 +1,8 @@
 use crate::state::{connect_loopback, strip_port, DaemonState, WorktreeEntry};
 use bytes::Bytes;
 use http::header::{
-    HeaderName, HeaderValue, ACCESS_CONTROL_ALLOW_ORIGIN, CONNECTION, COOKIE, HOST, LOCATION,
-    ORIGIN, REFERER, SET_COOKIE, UPGRADE,
+    HeaderName, HeaderValue, ACCEPT, ACCESS_CONTROL_ALLOW_ORIGIN, CONNECTION, COOKIE, HOST,
+    LOCATION, ORIGIN, REFERER, SET_COOKIE, UPGRADE,
 };
 use http::uri::{PathAndQuery, Scheme};
 use http::{Request, Response, StatusCode, Uri};
@@ -129,7 +129,17 @@ static HDR_X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-h
 static HDR_X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 static HDR_X_WT_WORKTREE: HeaderName = HeaderName::from_static("x-wt-host-worktree");
 static HDR_X_WT_PUBLIC_ORIGIN: HeaderName = HeaderName::from_static("x-wt-host-public-origin");
+static HDR_X_WT_HOPS: HeaderName = HeaderName::from_static("x-wt-host-hops");
 static HV_HTTP: HeaderValue = HeaderValue::from_static("http");
+const MAX_PROXY_HOPS: u8 = 5;
+static HV_HOPS: [HeaderValue; 6] = [
+    HeaderValue::from_static("0"),
+    HeaderValue::from_static("1"),
+    HeaderValue::from_static("2"),
+    HeaderValue::from_static("3"),
+    HeaderValue::from_static("4"),
+    HeaderValue::from_static("5"),
+];
 
 pub struct ProxyServer {
     state: Arc<DaemonState>,
@@ -218,6 +228,22 @@ impl ProxyServer {
             }
         }
 
+        // 0. Loop detection safeguard: stop infinite self-proxy loops (`508 Loop Detected`).
+        let incoming_hops: u8 = req
+            .headers()
+            .get(&HDR_X_WT_HOPS)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .unwrap_or(0);
+        if incoming_hops >= MAX_PROXY_HOPS {
+            return text_response(
+                StatusCode::LOOP_DETECTED,
+                format!(
+                    "wt-host: proxy loop detected ({incoming_hops} hops). Upstream is proxying back to wt-host.\n"
+                ),
+            );
+        }
+
         // HTTP/1.1 sends `Host` header; HTTP/2 sends `:authority` in `req.uri().authority()`.
         let host_header_opt = req
             .headers()
@@ -255,10 +281,33 @@ impl ProxyServer {
         };
 
         let Some(entry) = entry else {
+            let carry_pq = req
+                .uri()
+                .path_and_query()
+                .map(|p| p.as_str())
+                .unwrap_or("/");
             if is_bare_localhost_ci(host_no_port) {
-                return self.render_index_page().await;
+                return self
+                    .render_directory_page(StatusCode::OK, None, carry_pq, is_https)
+                    .await;
             }
             let host_display = host_header_opt.unwrap_or("");
+            let wants_html = req
+                .headers()
+                .get(ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .map(|a| a.contains("text/html"))
+                .unwrap_or(false);
+            if wants_html {
+                return self
+                    .render_directory_page(
+                        StatusCode::NOT_FOUND,
+                        Some(host_display),
+                        carry_pq,
+                        is_https,
+                    )
+                    .await;
+            }
             return text_response(
                 StatusCode::NOT_FOUND,
                 format!(
@@ -286,11 +335,13 @@ impl ProxyServer {
                 .metrics
                 .websocket_upgrades
                 .fetch_add(1, Ordering::Relaxed);
-            return self.handle_websocket_upgrade(req, entry, is_https).await;
+            return self
+                .handle_websocket_upgrade(req, entry, is_https, incoming_hops)
+                .await;
         }
 
         // 4. Regular HTTP/1.1 or HTTP/2 reverse proxy with precomputed Header Spoofing + Lock-Free Cookie Jar.
-        self.handle_http_proxy(req, entry, is_oauth_callback, is_https)
+        self.handle_http_proxy(req, entry, is_oauth_callback, is_https, incoming_hops)
             .await
     }
 
@@ -300,6 +351,7 @@ impl ProxyServer {
         entry: Arc<WorktreeEntry>,
         is_oauth_callback: bool,
         is_https: bool,
+        incoming_hops: u8,
     ) -> Response<ProxyBody> {
         let pq = req
             .uri()
@@ -325,7 +377,13 @@ impl ProxyServer {
         *req.uri_mut() = upstream_uri;
 
         // Synchronous, lock-free request header rewriting + per-worktree jar merge!
-        self.rewrite_request_headers_fast(req.headers_mut(), &entry, req_path, is_https);
+        self.rewrite_request_headers_fast(
+            req.headers_mut(),
+            &entry,
+            req_path,
+            is_https,
+            incoming_hops,
+        );
 
         let upstream_resp = match self.client.request(req).await {
             Ok(r) => r,
@@ -365,6 +423,7 @@ impl ProxyServer {
         mut req: Request<Incoming>,
         entry: Arc<WorktreeEntry>,
         is_https: bool,
+        incoming_hops: u8,
     ) -> Response<ProxyBody> {
         let pq = req
             .uri()
@@ -416,7 +475,13 @@ impl ProxyServer {
             }
         };
 
-        self.rewrite_request_headers_fast(up_req.headers_mut(), &entry, pq.path(), is_https);
+        self.rewrite_request_headers_fast(
+            up_req.headers_mut(),
+            &entry,
+            pq.path(),
+            is_https,
+            incoming_hops,
+        );
 
         let mut up_resp = match sender.send_request(up_req).await {
             Ok(r) => r,
@@ -469,6 +534,7 @@ impl ProxyServer {
         entry: &WorktreeEntry,
         req_path: &str,
         is_https: bool,
+        incoming_hops: u8,
     ) {
         let active_public_str = if is_https {
             entry
@@ -526,6 +592,8 @@ impl ProxyServer {
 
         headers.insert(HDR_X_WT_WORKTREE.clone(), entry.worktree_name_hv.clone());
         headers.insert(HDR_X_WT_PUBLIC_ORIGIN.clone(), active_public_hv.clone());
+        let next_hops = (incoming_hops + 1).min(MAX_PROXY_HOPS) as usize;
+        headers.insert(HDR_X_WT_HOPS.clone(), HV_HOPS[next_hops].clone());
 
         // Per-worktree immutable jar view — ZERO global CookieGraph lock contention,
         // single BytesMut -> HeaderValue allocation!
@@ -677,46 +745,132 @@ impl ProxyServer {
         }
     }
 
-    async fn render_index_page(&self) -> Response<ProxyBody> {
+    async fn render_directory_page(
+        &self,
+        status: StatusCode,
+        unknown_host: Option<&str>,
+        carry_pq: &str,
+        prefer_https: bool,
+    ) -> Response<ProxyBody> {
         let snap = self.state.status_snapshot().await;
+        let suffix = if carry_pq.is_empty() || carry_pq == "/" {
+            ""
+        } else {
+            carry_pq
+        };
+        let suffix_esc = escape_html(suffix);
+
         let mut rows = String::new();
         for wt in &snap.worktrees {
+            let base = if prefer_https {
+                wt.https_url.as_deref().unwrap_or(&wt.public_url)
+            } else {
+                &wt.public_url
+            };
+            let href = format!("{}{}", escape_html(base), suffix_esc);
+            let https_badge = wt
+                .https_url
+                .as_deref()
+                .filter(|_| !prefer_https)
+                .map(|u| {
+                    format!(
+                        " <a class=\"pill\" href=\"{}{}\">https</a>",
+                        escape_html(u),
+                        suffix_esc
+                    )
+                })
+                .unwrap_or_default();
             let peers = if wt.cookie_peers.is_empty() {
                 "isolated".to_string()
             } else {
-                wt.cookie_peers.join(", ")
+                escape_html(&wt.cookie_peers.join(", "))
             };
+            let st_label = format!("{:?}", wt.status).to_lowercase();
             rows.push_str(&format!(
-                "<tr><td><a href=\"{url}\">{host}</a></td><td>{status:?}</td><td>:{vp} &rarr; :{rp}</td><td>{peers}</td></tr>",
-                url = wt.public_url,
-                host = wt.host,
-                status = wt.status,
+                "<tr data-host=\"{host_l}\"><td><a class=\"host\" href=\"{href}\">{host}</a>{https_badge}</td><td><span class=\"st st-{st}\">{st}</span></td><td class=\"mono\">:{vp} &rarr; :{rp}</td><td class=\"muted\">{peers}</td></tr>",
+                host_l = escape_html(&wt.host.to_ascii_lowercase()),
+                href = href,
+                host = escape_html(&wt.host),
+                https_badge = https_badge,
+                st = st_label,
                 vp = wt.virtual_port,
                 rp = wt.real_port,
                 peers = peers
             ));
         }
         if rows.is_empty() {
-            rows.push_str("<tr><td colspan=\"4\">No worktrees registered yet. Run <code>wt-host run --worktree feat-a -- pnpm dev</code>.</td></tr>");
+            rows.push_str("<tr><td colspan=\"4\" class=\"muted\">No worktrees registered. Run <code>wt-host</code> or <code>wt-host run -- pnpm dev</code> in any worktree.</td></tr>");
         }
+
+        let heading = match unknown_host {
+            Some(h) => format!(
+                "<h1>Route not found</h1><p class=\"lead\">No worktree matches <code>{}</code>. Pick an active worktree below:</p>",
+                escape_html(h)
+            ),
+            None => "<h1>wt-host</h1>".to_string(),
+        };
+        let carry_note = if !suffix.is_empty() {
+            format!(
+                "<p class=\"carry\">Links preserve path: <code>{}</code></p>",
+                suffix_esc
+            )
+        } else {
+            String::new()
+        };
+        let (filter_html, filter_script) = if snap.worktrees.len() > 5 {
+            (
+                "<div class=\"filter\"><input id=\"q\" type=\"search\" placeholder=\"Filter worktrees...\" autocomplete=\"off\"></div>",
+                "<script>(function(){var i=document.getElementById('q');if(!i)return;var rows=document.querySelectorAll('tbody tr[data-host]');i.addEventListener('input',function(){var q=i.value.trim().toLowerCase();rows.forEach(function(r){r.hidden=r.getAttribute('data-host').indexOf(q)===-1;});});})();</script>",
+            )
+        } else {
+            ("", "")
+        };
+
         let html = format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\"><title>wt-host</title>\
-            <style>body{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;max-width:860px;margin:40px auto;padding:0 16px;color:#111}}\
-            table{{width:100%;border-collapse:collapse;margin-top:16px}}th,td{{text-align:left;padding:8px 10px;border-bottom:1px solid #ddd}}\
-            a{{color:#0b57d0}}</style></head><body>\
-            <h1>wt-host</h1><p>Proxy port: {port} &middot; Control API: <code>{ctrl}</code> &middot; <a href=\"/__wt/status\">/__wt/status</a></p>\
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>wt-host</title>\
+            <style>:root{{--bg:#fff;--fg:#111;--muted:#666;--border:#e5e5e5;--surface:#fafafa;--accent:#0b57d0;--ok:#137333;--sleep:#9a6700}}@media(prefers-color-scheme:dark){{:root{{--bg:#0b0b0c;--fg:#ececef;--muted:#8e8e93;--border:#26262a;--surface:#141417;--accent:#58a6ff;--ok:#3fb950;--sleep:#d29922}}}}\
+            *{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}}\
+            main{{max-width:920px;margin:48px auto;padding:0 20px}}h1{{font-size:20px;margin:0 0 6px;letter-spacing:-.01em}}\
+            .meta,.lead,.carry{{color:var(--muted);margin:4px 0 12px}}.carry code,.lead code,.meta code{{color:var(--fg);background:var(--surface);padding:2px 6px;border-radius:4px;border:1px solid var(--border);font:12px ui-monospace,SFMono-Regular,Menlo,monospace}}\
+            .filter{{margin:14px 0}}.filter input{{width:100%;max-width:340px;padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--fg);font-size:13px}}\
+            table{{width:100%;border-collapse:collapse;margin-top:12px;border:1px solid var(--border);border-radius:8px;overflow:hidden}}th,td{{text-align:left;padding:10px 12px;border-bottom:1px solid var(--border)}}th{{font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);background:var(--surface)}}tr:last-child td{{border-bottom:none}}\
+            a{{color:var(--accent);text-decoration:none}}a:hover{{text-decoration:underline}}.host{{font-weight:500}}.mono{{font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace}}.muted{{color:var(--muted)}}\
+            .pill{{margin-left:6px;font-size:11px;padding:1px 6px;border:1px solid var(--border);border-radius:999px;color:var(--muted)}}\
+            .st{{font-size:12px;font-weight:500}}.st-running,.st-external{{color:var(--ok)}}.st-sleeping,.st-waking{{color:var(--sleep)}}</style></head><body><main>\
+            {heading}<p class=\"meta\">Proxy <code>:{port}</code> &middot; TLD <code>.{tld}</code> &middot; Control <code>{ctrl}</code> &middot; <a href=\"/__wt/status\">/__wt/status</a></p>\
+            {carry_note}{filter_html}\
             <table><thead><tr><th>Worktree</th><th>Status</th><th>Port Map</th><th>Cookie Peers</th></tr></thead><tbody>{rows}</tbody></table>\
-            </body></html>",
+            </main>{filter_script}</body></html>",
+            heading = heading,
             port = snap.proxy_port,
-            ctrl = snap.control_url,
-            rows = rows
+            tld = escape_html(&snap.tld),
+            ctrl = escape_html(&snap.control_url),
+            carry_note = carry_note,
+            filter_html = filter_html,
+            rows = rows,
+            filter_script = filter_script,
         );
         Response::builder()
-            .status(StatusCode::OK)
+            .status(status)
             .header("content-type", "text/html; charset=utf-8")
             .body(full_body(html))
             .unwrap()
     }
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 struct ActiveConnGuard(Arc<WorktreeEntry>);

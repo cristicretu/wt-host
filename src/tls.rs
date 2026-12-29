@@ -115,7 +115,7 @@ impl LocalCa {
         if !clean.is_empty() && clean != "localhost" {
             sans.push(clean.clone());
             if let Some((_, parent)) = clean.split_once('.') {
-                if parent.ends_with(".localhost") || parent == "localhost" {
+                if parent.contains('.') || parent == "localhost" {
                     let wild = format!("*.{parent}");
                     if !sans.contains(&wild) {
                         sans.push(wild);
@@ -190,7 +190,7 @@ impl DynamicCertResolver {
     fn cache_key(sni: &str) -> String {
         let low = sni.trim().to_ascii_lowercase();
         if let Some((_, parent)) = low.split_once('.') {
-            if parent.ends_with(".localhost") || parent == "localhost" {
+            if parent.contains('.') || parent == "localhost" {
                 return format!("*.{parent}");
             }
         }

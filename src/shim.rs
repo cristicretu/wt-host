@@ -18,6 +18,7 @@ const TRAMPOLINE_RUNTIMES: &[&str] = &[
 
 #[derive(Debug, Clone)]
 pub struct ShimAssets {
+    pub runtime_dir: PathBuf,
     pub shim_lib_path: PathBuf,
     pub trampoline_bin_path: PathBuf,
     pub trampoline_dir: PathBuf,
@@ -81,6 +82,7 @@ impl ShimAssets {
         }
 
         Ok(Self {
+            runtime_dir: base_dir.to_path_buf(),
             shim_lib_path,
             trampoline_bin_path,
             trampoline_dir,
@@ -89,6 +91,7 @@ impl ShimAssets {
     }
 
     /// Build the environment variables to inject into a worktree child process.
+    #[allow(clippy::too_many_arguments)]
     pub fn build_child_env(
         &self,
         port_map: &[(u16, u16)],
@@ -100,6 +103,8 @@ impl ShimAssets {
         control_url: &str,
         cookie_peers: &[String],
         extra_env: &HashMap<String, String>,
+        tld: &str,
+        ca_cert_path: Option<&Path>,
     ) -> HashMap<String, String> {
         let mut env: HashMap<String, String> = std::env::vars().collect();
         for (k, v) in extra_env {
@@ -183,8 +188,84 @@ impl ShimAssets {
             virtual_port.to_string(),
         );
 
+        // Allow Vite 6-8 dev servers to accept `.localhost` (and any custom `--tld`)
+        // without editing vite.config.ts, even when spoof_localhost = false.
+        let mut vite_hosts: Vec<String> = env
+            .get("__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS")
+            .map(|s| {
+                s.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !vite_hosts.iter().any(|h| h == ".localhost") {
+            vite_hosts.push(".localhost".to_string());
+        }
+        let clean_tld = tld.trim().trim_matches('.');
+        if !clean_tld.is_empty() && clean_tld != "localhost" {
+            let dot_tld = format!(".{clean_tld}");
+            if !vite_hosts.iter().any(|h| h == &dot_tld) {
+                vite_hosts.push(dot_tld);
+            }
+        }
+        env.insert(
+            "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS".to_string(),
+            vite_hosts.join(","),
+        );
+
+        // Trust the wt-host Local Dev CA inside Node.js child processes (SSR fetch to https://...)
+        // by setting NODE_EXTRA_CA_CERTS — merging with any pre-existing CA bundle when present.
+        if let Some(ca_path) = ca_cert_path {
+            if ca_path.is_file() {
+                let effective_ca = self.resolve_node_extra_ca(
+                    env.get("NODE_EXTRA_CA_CERTS").map(|s| s.as_str()),
+                    ca_path,
+                );
+                env.insert("NODE_EXTRA_CA_CERTS".to_string(), effective_ca);
+            }
+        }
+
         env
     }
+
+    fn resolve_node_extra_ca(&self, existing: Option<&str>, wt_ca_path: &Path) -> String {
+        let wt_ca_str = wt_ca_path.to_string_lossy().to_string();
+        let Some(prev) = existing.map(str::trim).filter(|s| !s.is_empty()) else {
+            return wt_ca_str;
+        };
+        if prev == wt_ca_str {
+            return wt_ca_str;
+        }
+        let Ok(prev_bytes) = fs::read(prev) else {
+            return wt_ca_str;
+        };
+        let Ok(wt_bytes) = fs::read(wt_ca_path) else {
+            return prev.to_string();
+        };
+        let mut merged = Vec::with_capacity(prev_bytes.len() + wt_bytes.len() + 2);
+        merged.extend_from_slice(&prev_bytes);
+        if !merged.ends_with(b"\n") {
+            merged.push(b'\n');
+        }
+        merged.extend_from_slice(&wt_bytes);
+        let hash = fnv1a_64(&merged);
+        let bundle_path = self.runtime_dir.join(format!("ca-bundle-{hash:016x}.pem"));
+        if write_if_changed(&bundle_path, &merged).is_ok() {
+            bundle_path.to_string_lossy().to_string()
+        } else {
+            wt_ca_str
+        }
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), String> {

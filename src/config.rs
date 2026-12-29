@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 pub struct WtHostConfig {
     #[serde(default = "default_repo")]
     pub repo: String,
+    #[serde(default = "default_tld")]
+    pub tld: String,
     #[serde(default = "default_proxy_port")]
     pub proxy_port: u16,
     #[serde(default)]
@@ -91,6 +93,19 @@ fn default_repo() -> String {
     "app".to_string()
 }
 
+fn default_tld() -> String {
+    "localhost".to_string()
+}
+
+pub fn normalize_tld(raw: &str) -> String {
+    let cleaned = raw.trim().trim_matches('.').to_ascii_lowercase();
+    if cleaned.is_empty() {
+        "localhost".to_string()
+    } else {
+        cleaned
+    }
+}
+
 fn default_proxy_port() -> u16 {
     3000
 }
@@ -119,6 +134,7 @@ impl Default for WtHostConfig {
     fn default() -> Self {
         Self {
             repo: default_repo(),
+            tld: default_tld(),
             proxy_port: default_proxy_port(),
             https_port: None,
             control_port: default_control_port(),
