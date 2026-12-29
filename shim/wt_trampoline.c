@@ -15,6 +15,10 @@
  *     3. `execv()`s the real binary with identical argv & restored env (<0.2ms overhead).
  */
 
+#if !defined(__APPLE__)
+#define _GNU_SOURCE
+#endif
+
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
