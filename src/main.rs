@@ -1,0 +1,734 @@
+use clap::{Parser, Subcommand};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use wt_host::config::WtHostConfig;
+use wt_host::control::{bind_control_listener, serve_control_api};
+use wt_host::proxy::{bind_proxy_listener, ProxyServer};
+use wt_host::shim::ShimAssets;
+use wt_host::state::{default_runtime_dir, DaemonState, RegisterWorktreeRequest, StatusResponse};
+
+#[derive(Parser)]
+#[command(
+    name = "wt-host",
+    version,
+    about = "Zero-port-collision dev server router, localhost:3000 virtualization, and cookie-sharing graph for git worktrees"
+)]
+struct Cli {
+    /// Control API base URL for client subcommands
+    #[arg(long, global = true, env = "WT_HOST_CONTROL_URL", default_value = "http://127.0.0.1:47300")]
+    control: String,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Start the wt-host reverse proxy & control daemon
+    Daemon {
+        /// Optional path to wt-host.toml
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Repo name used in <worktree>.<repo>.localhost
+        #[arg(long)]
+        repo: Option<String>,
+        /// Public proxy port (default 3000)
+        #[arg(short, long)]
+        port: Option<u16>,
+        /// HTTP control API port on 127.0.0.1 (default 47300)
+        #[arg(long)]
+        control_port: Option<u16>,
+        /// Starting port for internal worktree port allocations (default 41000)
+        #[arg(long)]
+        port_range_start: Option<u16>,
+        /// Default worktree for bare localhost requests (when not an OAuth callback)
+        #[arg(long)]
+        default: Option<String>,
+        /// Disable Host/Origin localhost spoofing by default
+        #[arg(long)]
+        no_spoof: bool,
+    },
+
+    /// Run a dev server command inside a virtualized localhost:3000 worktree
+    Run {
+        /// Worktree name (e.g. feat-auth)
+        #[arg(short, long)]
+        worktree: String,
+        /// Optional repo override
+        #[arg(long)]
+        repo: Option<String>,
+        /// Primary virtual port the app thinks it binds (default 3000)
+        #[arg(long, default_value_t = 3000)]
+        virtual_port: u16,
+        /// Additional virtual ports to virtualize (e.g. --map 42069 --map 4000)
+        #[arg(long = "map")]
+        extra_virtual_ports: Vec<u16>,
+        /// Disable Host/Origin localhost spoofing for this worktree
+        #[arg(long)]
+        no_spoof: bool,
+        /// Command and arguments to execute (after `--`)
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+
+    /// Register a lazy wake-on-request managed worktree with the daemon
+    Register {
+        /// Worktree name
+        #[arg(short, long)]
+        worktree: String,
+        /// Optional repo override
+        #[arg(long)]
+        repo: Option<String>,
+        /// Working directory for the command
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Primary virtual port (default 3000)
+        #[arg(long, default_value_t = 3000)]
+        virtual_port: u16,
+        /// Additional virtual ports to virtualize
+        #[arg(long = "map")]
+        extra_virtual_ports: Vec<u16>,
+        /// Idle sleep timeout in seconds (0 = never auto-sleep)
+        #[arg(long, default_value_t = 300)]
+        idle_timeout: u64,
+        /// Start immediately instead of waiting for first request
+        #[arg(long)]
+        start: bool,
+        /// Disable localhost Host/Origin spoofing
+        #[arg(long)]
+        no_spoof: bool,
+        /// Command to run when waking the worktree (after `--`)
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+
+    /// Unregister and stop a worktree
+    Remove {
+        worktree: String,
+    },
+
+    /// Wake a sleeping managed worktree immediately
+    Wake {
+        worktree: String,
+    },
+
+    /// Put a running managed worktree to sleep
+    Sleep {
+        worktree: String,
+    },
+
+    /// Show recent stdout/stderr logs for a managed worktree
+    Logs {
+        worktree: String,
+    },
+
+    /// Show live daemon status, routes, port maps, and cookie graph
+    Status {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Inspect or modify the live cookie-sharing graph
+    Cookie {
+        #[command(subcommand)]
+        action: CookieCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum CookieCommands {
+    /// Show current cookie graph and jars
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear all groups and links (every worktree becomes isolated)
+    Isolate,
+    /// Set global default transitivity for link edges
+    Mode {
+        #[arg(long)]
+        transitive: bool,
+    },
+    /// Create or update a symmetric cookie-sharing group
+    Group {
+        name: String,
+        #[arg(required = true)]
+        members: Vec<String>,
+        /// Comma-separated glob patterns of cookie names to share
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+        /// Comma-separated glob patterns of cookie names to exclude
+        #[arg(long, value_delimiter = ',')]
+        exclude: Vec<String>,
+    },
+    /// Remove a cookie group
+    Ungroup {
+        name: String,
+    },
+    /// Add a cookie-sharing link from <src> to <dst>
+    Link {
+        from: String,
+        to: String,
+        /// Make link bidirectional (from <-> to)
+        #[arg(long)]
+        both: bool,
+        /// Propagate transitively across chained links
+        #[arg(long, conflicts_with = "non_transitive")]
+        transitive: bool,
+        /// Restrict propagation to direct neighbors only
+        #[arg(long, conflicts_with = "transitive")]
+        non_transitive: bool,
+        /// Comma-separated glob patterns of cookie names to share
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+        /// Comma-separated glob patterns of cookie names to exclude
+        #[arg(long, value_delimiter = ',')]
+        exclude: Vec<String>,
+    },
+    /// Remove a cookie-sharing link
+    Unlink {
+        from: String,
+        to: String,
+        /// Remove only the directed from -> to edge instead of both directions
+        #[arg(long)]
+        one_way: bool,
+    },
+    /// Clear all stored cookies in a worktree's jar
+    Clear {
+        worktree: String,
+    },
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    if let Err(err) = run(cli).await {
+        eprintln!("wt-host error: {err}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), String> {
+    let ctrl = cli.control.trim_end_matches('/').to_string();
+    match cli.command {
+        Commands::Daemon {
+            config,
+            repo,
+            port,
+            control_port,
+            port_range_start,
+            default,
+            no_spoof,
+        } => {
+            let mut cfg = match config {
+                Some(p) => WtHostConfig::load(&p)?,
+                None => {
+                    let local = PathBuf::from("wt-host.toml");
+                    if local.exists() {
+                        WtHostConfig::load(&local)?
+                    } else {
+                        WtHostConfig::default()
+                    }
+                }
+            };
+            if let Some(r) = repo {
+                cfg.repo = r;
+            }
+            if let Some(p) = port {
+                cfg.proxy_port = p;
+            }
+            if let Some(cp) = control_port {
+                cfg.control_port = cp;
+            }
+            if let Some(prs) = port_range_start {
+                cfg.port_range_start = prs;
+            }
+            if default.is_some() {
+                cfg.default_worktree = default;
+            }
+            if no_spoof {
+                cfg.spoof_localhost = false;
+            }
+
+            let initial_worktrees = cfg.worktrees.clone();
+            let state = DaemonState::from_config(cfg, None)?;
+
+            for (name, wt) in initial_worktrees {
+                state
+                    .register_worktree(RegisterWorktreeRequest {
+                        name,
+                        repo: None,
+                        cwd: wt.cwd,
+                        command: wt.command,
+                        virtual_port: wt.virtual_port,
+                        extra_virtual_ports: wt.extra_virtual_ports,
+                        real_port: None,
+                        idle_timeout_secs: wt.idle_timeout_secs,
+                        spoof_localhost: wt.spoof_localhost,
+                        env: wt.env,
+                        start_now: wt.auto_start,
+                    })
+                    .await?;
+            }
+
+            let proxy_v4 = bind_proxy_listener(state.proxy_port)
+                .await
+                .map_err(|e| format!("failed to bind proxy on 127.0.0.1:{}: {e}", state.proxy_port))?;
+            let proxy_v6 = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], state.proxy_port)))
+                .await
+                .ok();
+            let ctrl_listener = bind_control_listener(state.control_port)
+                .await
+                .map_err(|e| format!("failed to bind control API on 127.0.0.1:{}: {e}", state.control_port))?;
+
+            eprintln!(
+                "wt-host daemon listening: proxy=http://*.{}.localhost:{} control={} shim={}",
+                state.repo,
+                state.proxy_port,
+                state.control_url(),
+                state.shim.shim_lib_path.display()
+            );
+
+            let reaper = state.spawn_idle_reaper();
+            let proxy = ProxyServer::new(Arc::clone(&state));
+
+            let p4 = Arc::clone(&proxy);
+            tokio::spawn(async move {
+                let _ = p4.serve(proxy_v4).await;
+            });
+            if let Some(v6) = proxy_v6 {
+                let p6 = Arc::clone(&proxy);
+                tokio::spawn(async move {
+                    let _ = p6.serve(v6).await;
+                });
+            }
+            let st_ctrl = Arc::clone(&state);
+            tokio::spawn(async move {
+                let _ = serve_control_api(st_ctrl, ctrl_listener).await;
+            });
+
+            wait_for_shutdown_signal().await;
+            eprintln!("wt-host daemon shutting down...");
+            reaper.abort();
+            state.shutdown_all().await;
+            Ok(())
+        }
+
+        Commands::Run {
+            worktree,
+            repo,
+            virtual_port,
+            extra_virtual_ports,
+            no_spoof,
+            cmd,
+        } => {
+            let body = RegisterWorktreeRequest {
+                name: worktree.clone(),
+                repo,
+                cwd: std::env::current_dir().ok().map(|p| p.display().to_string()),
+                command: vec![], // foreground runner owns the child process
+                virtual_port,
+                extra_virtual_ports,
+                real_port: None,
+                idle_timeout_secs: 0,
+                spoof_localhost: if no_spoof { Some(false) } else { None },
+                env: HashMap::new(),
+                start_now: false,
+            };
+
+            let resp_val = http_request_json("POST", &format!("{ctrl}/api/worktrees"), Some(&body)).await?;
+            let registered_name = resp_val["name"].as_str().unwrap_or(&worktree).to_string();
+            let public_url = resp_val["public_url"].as_str().unwrap_or("").to_string();
+            let real_port = resp_val["real_port"].as_u64().unwrap_or(0) as u16;
+            let reg_repo = resp_val["repo"].as_str().unwrap_or("app").to_string();
+            let port_map: Vec<(u16, u16)> = resp_val["port_map"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|pair| {
+                            let p = pair.as_array()?;
+                            Some((p.first()?.as_u64()? as u16, p.get(1)?.as_u64()? as u16))
+                        })
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![(virtual_port, real_port)]);
+            let cookie_peers: Vec<String> = resp_val["cookie_peers"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let shim = ShimAssets::materialize(&default_runtime_dir())?;
+            let child_env = shim.build_child_env(
+                &port_map,
+                virtual_port,
+                real_port,
+                &registered_name,
+                &reg_repo,
+                &public_url,
+                &ctrl,
+                &cookie_peers,
+                &HashMap::new(),
+            );
+
+            eprintln!(
+                "wt-host: {} -> {} (virtual :{} -> real :{}, peers: {})",
+                registered_name,
+                public_url,
+                virtual_port,
+                real_port,
+                if cookie_peers.is_empty() {
+                    "isolated".to_string()
+                } else {
+                    cookie_peers.join(",")
+                }
+            );
+
+            let mut child = tokio::process::Command::new(&cmd[0])
+                .args(&cmd[1..])
+                .env_clear()
+                .envs(child_env)
+                .spawn()
+                .map_err(|e| format!("failed to spawn `{}`: {e}", cmd.join(" ")))?;
+
+            let exit_code = tokio::select! {
+                res = child.wait() => {
+                    res.map(|s| s.code().unwrap_or(0)).unwrap_or(1)
+                }
+                _ = wait_for_shutdown_signal() => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    130
+                }
+            };
+
+            let _ = http_request_json::<serde_json::Value>(
+                "DELETE",
+                &format!("{ctrl}/api/worktrees/{registered_name}"),
+                None,
+            )
+            .await;
+
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+            Ok(())
+        }
+
+        Commands::Register {
+            worktree,
+            repo,
+            cwd,
+            virtual_port,
+            extra_virtual_ports,
+            idle_timeout,
+            start,
+            no_spoof,
+            cmd,
+        } => {
+            let body = RegisterWorktreeRequest {
+                name: worktree,
+                repo,
+                cwd: cwd.or_else(|| std::env::current_dir().ok().map(|p| p.display().to_string())),
+                command: cmd,
+                virtual_port,
+                extra_virtual_ports,
+                real_port: None,
+                idle_timeout_secs: idle_timeout,
+                spoof_localhost: if no_spoof { Some(false) } else { None },
+                env: HashMap::new(),
+                start_now: start,
+            };
+            let val = http_request_json("POST", &format!("{ctrl}/api/worktrees"), Some(&body)).await?;
+            println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            Ok(())
+        }
+
+        Commands::Remove { worktree } => {
+            let val = http_request_json::<serde_json::Value>(
+                "DELETE",
+                &format!("{ctrl}/api/worktrees/{worktree}"),
+                None,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            Ok(())
+        }
+
+        Commands::Wake { worktree } => {
+            let val = http_request_json::<serde_json::Value>(
+                "POST",
+                &format!("{ctrl}/api/worktrees/{worktree}/wake"),
+                None,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            Ok(())
+        }
+
+        Commands::Sleep { worktree } => {
+            let val = http_request_json::<serde_json::Value>(
+                "POST",
+                &format!("{ctrl}/api/worktrees/{worktree}/sleep"),
+                None,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            Ok(())
+        }
+
+        Commands::Logs { worktree } => {
+            let val = http_request_json::<serde_json::Value>(
+                "GET",
+                &format!("{ctrl}/api/logs/{worktree}"),
+                None,
+            )
+            .await?;
+            if let Some(lines) = val["lines"].as_array() {
+                for l in lines {
+                    if let Some(s) = l.as_str() {
+                        println!("{s}");
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        Commands::Status { json } => {
+            let val = http_request_json::<serde_json::Value>("GET", &format!("{ctrl}/api/status"), None).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else {
+                let st: StatusResponse =
+                    serde_json::from_value(val).map_err(|e| format!("parse error: {e}"))?;
+                println!(
+                    "wt-host (repo: {}, proxy: :{}, control: {})",
+                    st.repo, st.proxy_port, st.control_url
+                );
+                if st.worktrees.is_empty() {
+                    println!("  no worktrees registered");
+                } else {
+                    for wt in &st.worktrees {
+                        let peers = if wt.cookie_peers.is_empty() {
+                            "isolated".to_string()
+                        } else {
+                            wt.cookie_peers.join(",")
+                        };
+                        println!(
+                            "  {:<18} {:<10} {}  (:{} -> :{})  cookies=[{}]",
+                            wt.name,
+                            format!("{:?}", wt.status).to_lowercase(),
+                            wt.public_url,
+                            wt.virtual_port,
+                            wt.real_port,
+                            peers
+                        );
+                    }
+                }
+                println!(
+                    "  metrics: reqs={} wakes={} sleeps={} oauth={} ws={}",
+                    st.metrics.requests_total,
+                    st.metrics.wakes_total,
+                    st.metrics.sleeps_total,
+                    st.metrics.oauth_callbacks_routed,
+                    st.metrics.websocket_upgrades
+                );
+            }
+            Ok(())
+        }
+
+        Commands::Cookie { action } => match action {
+            CookieCommands::Status { json } => {
+                let val = http_request_json::<serde_json::Value>("GET", &format!("{ctrl}/api/cookies"), None).await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                }
+                Ok(())
+            }
+            CookieCommands::Isolate => {
+                let val = http_request_json(
+                    "POST",
+                    &format!("{ctrl}/api/cookies/mode"),
+                    Some(&serde_json::json!({ "isolated": true })),
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                Ok(())
+            }
+            CookieCommands::Mode { transitive } => {
+                let val = http_request_json(
+                    "POST",
+                    &format!("{ctrl}/api/cookies/mode"),
+                    Some(&serde_json::json!({ "transitive": transitive })),
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                Ok(())
+            }
+            CookieCommands::Group {
+                name,
+                members,
+                only,
+                exclude,
+            } => {
+                let val = http_request_json(
+                    "POST",
+                    &format!("{ctrl}/api/cookies/group"),
+                    Some(&serde_json::json!({
+                        "name": name,
+                        "members": members,
+                        "only": only,
+                        "exclude": exclude
+                    })),
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                Ok(())
+            }
+            CookieCommands::Ungroup { name } => {
+                let val = http_request_json::<serde_json::Value>(
+                    "DELETE",
+                    &format!("{ctrl}/api/cookies/group/{name}"),
+                    None,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                Ok(())
+            }
+            CookieCommands::Link {
+                from,
+                to,
+                both,
+                transitive,
+                non_transitive,
+                only,
+                exclude,
+            } => {
+                let trans_opt = if transitive {
+                    Some(true)
+                } else if non_transitive {
+                    Some(false)
+                } else {
+                    None
+                };
+                let val = http_request_json(
+                    "POST",
+                    &format!("{ctrl}/api/cookies/link"),
+                    Some(&serde_json::json!({
+                        "from": from,
+                        "to": to,
+                        "bidirectional": both,
+                        "transitive": trans_opt,
+                        "only": only,
+                        "exclude": exclude
+                    })),
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                Ok(())
+            }
+            CookieCommands::Unlink { from, to, one_way } => {
+                let val = http_request_json(
+                    "POST",
+                    &format!("{ctrl}/api/cookies/unlink"),
+                    Some(&serde_json::json!({
+                        "from": from,
+                        "to": to,
+                        "bidirectional": !one_way
+                    })),
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                Ok(())
+            }
+            CookieCommands::Clear { worktree } => {
+                let val = http_request_json::<serde_json::Value>(
+                    "DELETE",
+                    &format!("{ctrl}/api/cookies/jar/{worktree}"),
+                    None,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                Ok(())
+            }
+        },
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).expect("sigterm handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Lightweight HTTP/1.1 JSON client using hyper (no extra reqwest dependency in release binary).
+async fn http_request_json<T: serde::Serialize>(
+    method: &str,
+    url: &str,
+    body: Option<&T>,
+) -> Result<serde_json::Value, String> {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::client::legacy::Client;
+    use hyper_util::rt::TokioExecutor;
+
+    let client: Client<_, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build_http();
+
+    let payload = match body {
+        Some(v) => Bytes::from(serde_json::to_vec(v).map_err(|e| e.to_string())?),
+        None => Bytes::new(),
+    };
+
+    let req = http::Request::builder()
+        .method(method)
+        .uri(url)
+        .header("content-type", "application/json")
+        .body(Full::new(payload))
+        .map_err(|e| e.to_string())?;
+
+    let resp = client
+        .request(req)
+        .await
+        .map_err(|e| format!("failed to contact wt-host daemon at {url}: {e}"))?;
+
+    let status = resp.status();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| e.to_string())?
+        .to_bytes();
+
+    let json: serde_json::Value =
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::json!({ "raw": String::from_utf8_lossy(&bytes) }));
+
+    if !status.is_success() {
+        let msg = json["error"]
+            .as_str()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| json.to_string());
+        return Err(format!("HTTP {}: {msg}", status.as_u16()));
+    }
+
+    Ok(json)
+}

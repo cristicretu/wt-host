@@ -1,0 +1,4 @@
+/target
+.wt-host/
+*.log
+.DS_Store

@@ -1,0 +1,237 @@
+use crate::cookie_graph::CookieFilter;
+use crate::state::{DaemonState, RegisterWorktreeRequest};
+use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
+use serde::Deserialize;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+
+#[derive(Debug, Deserialize)]
+struct CookieModeReq {
+    #[serde(default)]
+    isolated: bool,
+    #[serde(default)]
+    transitive: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CookieGroupReq {
+    name: String,
+    members: Vec<String>,
+    #[serde(default)]
+    only: Vec<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CookieLinkReq {
+    from: String,
+    to: String,
+    #[serde(default)]
+    bidirectional: bool,
+    #[serde(default)]
+    transitive: Option<bool>,
+    #[serde(default)]
+    only: Vec<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CookieUnlinkReq {
+    from: String,
+    to: String,
+    #[serde(default = "default_true")]
+    bidirectional: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub async fn serve_control_api(state: Arc<DaemonState>, listener: TcpListener) -> std::io::Result<()> {
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
+        let state = Arc::clone(&state);
+
+        tokio::spawn(async move {
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let state = Arc::clone(&state);
+                async move { Ok::<_, Infallible>(handle_control(state, req).await) }
+            });
+            let _ = auto::Builder::new(TokioExecutor::new())
+                .serve_connection(io, svc)
+                .await;
+        });
+    }
+}
+
+pub async fn bind_control_listener(port: u16) -> std::io::Result<TcpListener> {
+    TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await
+}
+
+async fn handle_control(state: Arc<DaemonState>, req: Request<Incoming>) -> Response<Full<Bytes>> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+
+    match (method, path.as_str()) {
+        (Method::GET, "/api/health") => json_ok(&serde_json::json!({ "ok": true })),
+        (Method::GET, "/api/status") => {
+            let snap = state.status_snapshot().await;
+            json_ok(&snap)
+        }
+        (Method::GET, "/api/cookies") => {
+            let snap = state.cookie_graph.read().await.snapshot();
+            json_ok(&snap)
+        }
+        (Method::POST, "/api/worktrees") => {
+            let body = match read_json::<RegisterWorktreeRequest>(req).await {
+                Ok(v) => v,
+                Err(e) => return json_err(StatusCode::BAD_REQUEST, &e),
+            };
+            match state.register_worktree(body).await {
+                Ok(snap) => json_ok(&snap),
+                Err(e) => json_err(StatusCode::BAD_REQUEST, &e),
+            }
+        }
+        (Method::POST, "/api/cookies/mode") => {
+            let body = match read_json::<CookieModeReq>(req).await {
+                Ok(v) => v,
+                Err(e) => return json_err(StatusCode::BAD_REQUEST, &e),
+            };
+            let mut g = state.cookie_graph.write().await;
+            if body.isolated {
+                g.set_isolated();
+            }
+            if let Some(t) = body.transitive {
+                g.set_default_transitive(t);
+            }
+            json_ok(&g.snapshot())
+        }
+        (Method::POST, "/api/cookies/group") => {
+            let body = match read_json::<CookieGroupReq>(req).await {
+                Ok(v) => v,
+                Err(e) => return json_err(StatusCode::BAD_REQUEST, &e),
+            };
+            let mut g = state.cookie_graph.write().await;
+            g.upsert_group(
+                body.name,
+                body.members,
+                CookieFilter {
+                    only: body.only,
+                    exclude: body.exclude,
+                },
+            );
+            json_ok(&g.snapshot())
+        }
+        (Method::POST, "/api/cookies/link") => {
+            let body = match read_json::<CookieLinkReq>(req).await {
+                Ok(v) => v,
+                Err(e) => return json_err(StatusCode::BAD_REQUEST, &e),
+            };
+            let mut g = state.cookie_graph.write().await;
+            g.add_link(
+                body.from,
+                body.to,
+                body.bidirectional,
+                body.transitive,
+                CookieFilter {
+                    only: body.only,
+                    exclude: body.exclude,
+                },
+            );
+            json_ok(&g.snapshot())
+        }
+        (Method::POST, "/api/cookies/unlink") | (Method::DELETE, "/api/cookies/link") => {
+            let body = match read_json::<CookieUnlinkReq>(req).await {
+                Ok(v) => v,
+                Err(e) => return json_err(StatusCode::BAD_REQUEST, &e),
+            };
+            let mut g = state.cookie_graph.write().await;
+            let removed = g.remove_link(&body.from, &body.to, body.bidirectional);
+            json_ok(&serde_json::json!({ "removed": removed, "cookies": g.snapshot() }))
+        }
+        (Method::DELETE, p) if p.starts_with("/api/worktrees/") => {
+            let name = &p["/api/worktrees/".len()..];
+            let removed = state.remove_worktree(name).await;
+            json_ok(&serde_json::json!({ "removed": removed }))
+        }
+        (Method::POST, p) if p.starts_with("/api/worktrees/") && p.ends_with("/wake") => {
+            let name = &p["/api/worktrees/".len()..p.len() - "/wake".len()];
+            let Some(entry) = state.get_worktree(name).await else {
+                return json_err(StatusCode::NOT_FOUND, "worktree not found");
+            };
+            match state.ensure_awake(&entry).await {
+                Ok(()) => json_ok(&state.snapshot_entry(&entry).await),
+                Err(e) => json_err(StatusCode::BAD_GATEWAY, &e),
+            }
+        }
+        (Method::POST, p) if p.starts_with("/api/worktrees/") && p.ends_with("/sleep") => {
+            let name = &p["/api/worktrees/".len()..p.len() - "/sleep".len()];
+            let Some(entry) = state.get_worktree(name).await else {
+                return json_err(StatusCode::NOT_FOUND, "worktree not found");
+            };
+            let stopped = state.stop_entry(&entry).await;
+            json_ok(&serde_json::json!({ "slept": stopped, "worktree": state.snapshot_entry(&entry).await }))
+        }
+        (Method::GET, p) if p.starts_with("/api/logs/") => {
+            let name = &p["/api/logs/".len()..];
+            let Some(entry) = state.get_worktree(name).await else {
+                return json_err(StatusCode::NOT_FOUND, "worktree not found");
+            };
+            let lines: Vec<String> = entry.logs.lock().await.iter().cloned().collect();
+            json_ok(&serde_json::json!({ "worktree": entry.name, "lines": lines }))
+        }
+        (Method::DELETE, p) if p.starts_with("/api/cookies/group/") => {
+            let name = &p["/api/cookies/group/".len()..];
+            let mut g = state.cookie_graph.write().await;
+            let removed = g.remove_group(name);
+            json_ok(&serde_json::json!({ "removed": removed, "cookies": g.snapshot() }))
+        }
+        (Method::DELETE, p) if p.starts_with("/api/cookies/jar/") => {
+            let name = &p["/api/cookies/jar/".len()..];
+            let mut g = state.cookie_graph.write().await;
+            g.clear_jar(name);
+            json_ok(&serde_json::json!({ "cleared": name }))
+        }
+        _ => json_err(StatusCode::NOT_FOUND, "unknown control API endpoint"),
+    }
+}
+
+async fn read_json<T: for<'de> Deserialize<'de>>(req: Request<Incoming>) -> Result<T, String> {
+    let bytes = req
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| format!("failed to read body: {e}"))?
+        .to_bytes();
+    serde_json::from_slice(&bytes).map_err(|e| format!("invalid JSON: {e}"))
+}
+
+fn json_ok<T: serde::Serialize>(val: &T) -> Response<Full<Bytes>> {
+    let body = serde_json::to_vec_pretty(val).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap()
+}
+
+fn json_err(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
+    let body = serde_json::to_vec(&serde_json::json!({ "error": msg })).unwrap_or_default();
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap()
+}

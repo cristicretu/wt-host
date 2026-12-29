@@ -1,0 +1,138 @@
+# wt-host
+
+Local dev server router, transparent `localhost:3000` socket virtualization engine, and programmable cookie-sharing graph for parallel git worktrees.
+
+Run 50 worktrees whose apps all hardcode `http://localhost:3000` (OAuth redirect URIs, Better Auth `baseURL`/`trustedOrigins`, SSR self-fetches, WebSocket HMR, secondary devtools ports) with zero `EADDRINUSE`, zero `sudo`, and zero `/etc/hosts` edits.
+
+## Architecture
+
+`wt-host` combines two layers in a single self-contained binary (embedding `libwt_shim.{dylib,so}` and `wt-trampoline`):
+
+1. **OS Socket Virtualization (`shim/wt_shim.c` + `shim/wt_trampoline.c`)**
+   - Injected via `DYLD_INSERT_LIBRARIES` (macOS `__DATA,__interpose`) or `LD_PRELOAD` (Linux `dlsym(RTLD_NEXT)`).
+   - Intercepts `bind()`, `connect()`, `connectx()` (macOS), `getsockname()`, `getpeername()`, `close()`, `dup()`, and `dup2()` across IPv4 (`127.0.0.0/8`, `0.0.0.0`) and IPv6 (`::1`, `::`, `::ffff:127.x.x.x`).
+   - Rewrites `bind(:3000)` to a worktree-private port (e.g. `:41001`) while `getsockname()` continues reporting `:3000` to the app.
+   - Rewrites loopback `connect(:3000)` inside that worktree's process tree to `:41001`, so SSR calls like `fetch("http://localhost:3000/api/...")` stay isolated inside their own worktree.
+   - Preserves interposition across macOS SIP-protected shells (`/bin/sh`, `/usr/bin/env`) via `wt-trampoline`, a non-SIP PATH wrapper that restores `DYLD_INSERT_LIBRARIES` from `WT_SHIM_DYLIB` before `execv`ing `node`, `bun`, `python3`, etc.
+   - Supports multi-port virtualization via `WT_PORT_MAP="3000=41001,42069=41002"` (e.g. Vite `:3000` + TanStack devtools `:42069`).
+
+2. **Reverse Proxy, OAuth Callback Router, and Cookie-Sharing Graph (`src/`)**
+   - Listens on `127.0.0.1:3000` and `[::1]:3000`, routing `<branch>.<repo>.localhost:3000` (RFC 6761 native browser resolution) to each worktree's private port.
+   - Rewrites `Host`, `Origin`, `Referer`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Location`, and `Access-Control-Allow-Origin`, and proxies WebSocket upgrades bidirectionally (`hyper::upgrade` + `copy_bidirectional`).
+   - **OAuth callback router:** Detects outbound 3xx redirects whose `redirect_uri` targets `http://localhost:3000/...` (matching Better Auth `/api/better-auth/callback/*`, NextAuth `/api/auth/callback/*`, etc.), indexes active flows by `state` (safe under concurrent logins across worktrees) and callback path, routes the bare `http://localhost:3000/...` callback straight to the initiating worktree with that worktree's server-side state cookie injected, syncs the resulting session cookies, and redirects back to `http://<branch>.<repo>.localhost:3000/...`.
+   - **Authoritative Cookie Graph:** Strips `Domain=` from backend `Set-Cookie` headers so browser cookies stay host-only (`__Host-` safe, zero accidental subdomain bleed), stores per-worktree jars with monotonic Lamport versioning, propagates writes and `Max-Age=0` deletions across configured graph edges, merges jars into upstream `Cookie` headers, and emits `Set-Cookie` headers to keep browser DevTools and `document.cookie` synchronized.
+   - **Lazy wake & auto-sleep:** Managed worktrees start sleeping (`0` RAM/CPU), wake once under a single-flight lock while holding incoming HTTP/WS requests until the port accepts connections, and terminate their process group (`killpg`) after `idle_timeout_secs`.
+
+## Build
+
+```bash
+cargo build --release
+# Binary is at ./target/release/wt-host (self-contained with embedded shim + trampoline)
+```
+
+## Quick Start
+
+Start the proxy and control daemon:
+
+```bash
+wt-host daemon --repo anara --port 3000
+```
+
+Launch multiple worktrees in separate terminals — every one binds `PORT=3000` simultaneously:
+
+```bash
+# Terminal 1 (worktree feat-auth)
+wt-host run --worktree feat-auth --map 42069 -- pnpm dev
+# -> http://feat-auth.anara.localhost:3000
+
+# Terminal 2 (worktree feat-ui)
+wt-host run --worktree feat-ui --map 42069 -- pnpm dev
+# -> http://feat-ui.anara.localhost:3000
+```
+
+Or register lazy wake-on-request worktrees (or declare them in `wt-host.toml`, see [wt-host.example.toml](wt-host.example.toml)):
+
+```bash
+wt-host register --worktree feat-old \
+  --cwd /path/to/repo/.worktrees/feat-old/apps/web \
+  --map 42069 \
+  --idle-timeout 300 \
+  -- pnpm dev
+```
+
+## Cookie-Sharing Graph
+
+All topologies can be configured statically in `wt-host.toml` or mutated live via CLI / HTTP control API (`http://127.0.0.1:47300`):
+
+```bash
+# Default: all worktrees isolated
+wt-host cookie isolate
+
+# Pairwise symmetric clusters: A<->B share, C<->D share
+wt-host cookie group pair-ab feat-a feat-b
+wt-host cookie group pair-cd feat-c feat-d
+
+# Non-transitive chain: A<->C and C<->D
+#   A -> C (not D), C -> A & D, D -> C (not A)
+wt-host cookie link feat-a feat-c --both --non-transitive
+wt-host cookie link feat-c feat-d --both --non-transitive
+
+# Transitive chain: A<->C and C<->D form one shared ring (A <-> C <-> D)
+wt-host cookie link feat-a feat-c --both --transitive
+wt-host cookie link feat-c feat-d --both --transitive
+
+# Share only auth session cookies while isolating CSRF and OAuth state cookies
+wt-host cookie link feat-a feat-b --both \
+  --only "better-auth.*,__Secure-better-auth.*,__Host-*" \
+  --exclude "*csrf*,*state*"
+```
+
+## Anara / Vite / Next.js + Better Auth Notes
+
+Patterns verified against real monorepo auth configurations (TanStack Start / Vite / Next.js + Better Auth):
+
+- **Aligned `X-Forwarded-Host` and `Origin`:** Dev-auth and origin guards often derive the request origin from `x-forwarded-host` + `x-forwarded-proto` before falling back to `request.url`. With `spoof_localhost = true` (default), `wt-host` aligns `Host`, `Origin`, `Referer`, `X-Forwarded-Host`, and `X-Forwarded-Proto` to `http://localhost:<virtual_port>` so strict origin checks pass.
+- **Secondary dev ports:** Configs like `devtoolsPort = 42069 + (serverPort - 3000)` collide whenever multiple worktrees think `PORT=3000`. Pass `--map 42069` (or `extra_virtual_ports = [42069]`) to virtualize secondary ports per worktree.
+- **Better Auth OAuth callbacks & `__Secure-` / `__Host-` cookies:** Better Auth sets `__Secure-better-auth.state` on the worktree subdomain before redirecting to Google/GitHub with `redirect_uri=http://localhost:3000/api/better-auth/callback/google`. Because `wt-host` holds the worktree's authoritative cookie jar, it injects that state cookie when the callback hits bare `localhost:3000`, keeping CSRF state checks enabled without app changes.
+- **Subdomain cookie leakage:** Cross-subdomain cookie configs (`Domain=.anara.local.anara.localhost`) force all subdomains to share sessions. `wt-host` strips `Domain=` from browser `Set-Cookie` headers and enforces sharing strictly via the Cookie Graph.
+
+## Agent Introspection
+
+Every child process receives:
+
+- `WT_HOST_URL` (`http://feat-auth.anara.localhost:3000`)
+- `WT_HOST_WORKTREE` (`feat-auth`)
+- `WT_HOST_COOKIE_PEERS` (comma-separated peers sharing cookies with this worktree)
+- `WT_HOST_CONTROL_URL` (`http://127.0.0.1:47300`)
+- `WT_HOST_VIRTUAL_PORT` / `WT_HOST_REAL_PORT`
+
+Live state is available via CLI or HTTP:
+
+```bash
+wt-host status --json
+curl -s http://localhost:3000/__wt/status
+```
+
+See [SKILL.md](SKILL.md) for the agent skill reference.
+
+## Verification & Latency Benchmark
+
+Run unit tests and end-to-end multi-process proof tests (6 concurrent Node.js + Bun servers hardcoding `:3000`, SSR self-fetch isolation, WebSocket upgrade echo, concurrent OAuth callbacks, all 4 cookie graph topologies, lazy wake + auto-sleep, CLI binary):
+
+```bash
+cargo test --release
+```
+
+Run the interleaved A/B latency overhead benchmark (7 alternating rounds x 500 keep-alive requests per path):
+
+```bash
+node tests/scripts/bench_latency.mjs
+```
+
+Measured on `darwin arm64` (Apple M4 Max, Node `v24.9.0`, release build, 10,500 total requests):
+
+| Path | p50 (ms) | p95 (ms) | Overhead vs Direct (p50 / p95) |
+| :--- | ---: | ---: | ---: |
+| Direct loopback to Node backend | 0.047 | 0.054 | baseline |
+| Proxied via `wt-host` (empty jar) | 0.080 | 0.096 | +0.033 / +0.042 |
+| Proxied via `wt-host` (active Cookie Graph jar) | 0.080 | 0.095 | +0.033 / +0.041 |

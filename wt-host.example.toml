@@ -1,0 +1,45 @@
+# Example wt-host.toml for a monorepo like Anara (TanStack Start / Vite + Better Auth)
+# or Next.js + Better Auth / NextAuth.
+
+repo = "anara"
+proxy_port = 3000
+control_port = 47300
+port_range_start = 41000
+spoof_localhost = true
+wake_timeout_ms = 30000
+
+[cookies]
+# Default transitivity for explicit `[[cookies.links]]` edges.
+# false = direct neighbors only; true = connected components.
+transitive = false
+
+# Example 1: Pairwise groups (feat-a <-> feat-b share; feat-c <-> feat-d share)
+# [cookies.groups.pair-ab]
+# members = ["feat-a", "feat-b"]
+# only = ["better-auth.*", "__Secure-better-auth.*", "__Host-*"]
+# exclude = ["*csrf*", "*state*"]
+#
+# [cookies.groups.pair-cd]
+# members = ["feat-c", "feat-d"]
+
+# Example 2: Chain topology (feat-a <-> feat-c and feat-c <-> feat-d)
+# [[cookies.links]]
+# from = "feat-a"
+# to = "feat-c"
+# bidirectional = true
+# transitive = false
+#
+# [[cookies.links]]
+# from = "feat-c"
+# to = "feat-d"
+# bidirectional = true
+# transitive = false
+
+# Example managed lazy worktree (sleeps after 300s idle -> 0 RAM/CPU; wakes on first HTTP hit)
+# [worktrees.feat-auth]
+# cwd = "/path/to/anara/.worktrees/feat-auth/apps/web"
+# command = ["pnpm", "dev"]
+# virtual_port = 3000
+# extra_virtual_ports = [42069] # e.g. TanStack devtools eventBus port
+# idle_timeout_secs = 300
+# auto_start = false

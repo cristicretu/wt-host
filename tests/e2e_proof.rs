@@ -1,0 +1,874 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use wt_host::config::WtHostConfig;
+use wt_host::control::{bind_control_listener, serve_control_api};
+use wt_host::cookie_graph::CookieFilter;
+use wt_host::proxy::{bind_proxy_listener, ProxyServer};
+use wt_host::state::{DaemonState, RegisterWorktreeRequest, WorktreeStatus};
+
+static HARNESS_PORT_BASE: AtomicU16 = AtomicU16::new(43_000);
+
+struct TestHarness {
+    state: Arc<DaemonState>,
+    proxy_port: u16,
+    control_port: u16,
+    client: reqwest::Client,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl TestHarness {
+    async fn start() -> Self {
+        let proxy_listener = bind_proxy_listener(0).await.expect("bind proxy");
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let ctrl_listener = bind_control_listener(0).await.expect("bind control");
+        let control_port = ctrl_listener.local_addr().unwrap().port();
+        let range_start = HARNESS_PORT_BASE.fetch_add(200, Ordering::Relaxed);
+
+        let cfg = WtHostConfig {
+            repo: "anara".to_string(),
+            proxy_port,
+            control_port,
+            port_range_start: range_start,
+            spoof_localhost: true,
+            wake_timeout_ms: 15_000,
+            default_worktree: None,
+            ..Default::default()
+        };
+
+        let runtime_dir =
+            std::env::temp_dir().join(format!("wt-host-e2e-{}", std::process::id()));
+        let state = DaemonState::from_config(cfg, Some(runtime_dir)).expect("state");
+        let reaper = state.spawn_idle_reaper();
+
+        let proxy = ProxyServer::new(Arc::clone(&state));
+        let p_task = tokio::spawn(async move {
+            let _ = proxy.serve(proxy_listener).await;
+        });
+        let c_state = Arc::clone(&state);
+        let c_task = tokio::spawn(async move {
+            let _ = serve_control_api(c_state, ctrl_listener).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        Self {
+            state,
+            proxy_port,
+            control_port,
+            client,
+            tasks: vec![reaper, p_task, c_task],
+        }
+    }
+
+    fn script_path(name: &str) -> String {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("scripts")
+            .join(name)
+            .to_string_lossy()
+            .to_string()
+    }
+
+    async fn get_host(&self, host: &str, path: &str) -> reqwest::Response {
+        self.client
+            .get(format!("http://127.0.0.1:{}{}", self.proxy_port, path))
+            .header("Host", format!("{}:{}", host, self.proxy_port))
+            .send()
+            .await
+            .expect("http get")
+    }
+
+    async fn get_host_with_headers(
+        &self,
+        host: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> reqwest::Response {
+        let mut req = self
+            .client
+            .get(format!("http://127.0.0.1:{}{}", self.proxy_port, path))
+            .header("Host", format!("{}:{}", host, self.proxy_port));
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        req.send().await.expect("http get with headers")
+    }
+
+    async fn shutdown(self) {
+        self.state.shutdown_all().await;
+        for t in self.tasks {
+            t.abort();
+        }
+    }
+}
+
+/// Proof Gate 1:
+/// - Simultaneously launch 6 real servers (4 real Node.js + 2 real Bun) ALL hardcoding port 3000!
+/// - Also verify multi-port virtualization (:3000 + :42069) on Node!
+/// - Verify zero EADDRINUSE, reported_port == 3000, isolated SSR self-fetch (`http://localhost:3000/whoami`),
+///   Host/Origin/Referer/X-Forwarded-Host/Location/CORS rewriting, WebSocket upgrade echo,
+///   AND concurrent hardcoded `http://localhost:<proxy>/api/better-auth/callback/google` OAuth round-trips!
+#[tokio::test]
+async fn proof_gate_1_six_parallel_port_3000_node_and_bun_plus_oauth_and_ws() {
+    let h = TestHarness::start().await;
+    let node_script = TestHarness::script_path("node_server.mjs");
+    let bun_script = TestHarness::script_path("bun_server.ts");
+
+    // Register 4 real Node.js servers + 2 real Bun servers ALL hardcoding port 3000!
+    let node_wts = ["node-a", "node-b", "node-c", "node-d"];
+    for wt in node_wts {
+        let mut env = HashMap::new();
+        env.insert("TEST_WT_NAME".to_string(), wt.to_string());
+        env.insert("TEST_VIRTUAL_PORT".to_string(), "3000".to_string());
+        env.insert("TEST_EXTRA_PORT".to_string(), "42069".to_string());
+
+        h.state
+            .register_worktree(RegisterWorktreeRequest {
+                name: wt.to_string(),
+                repo: Some("anara".to_string()),
+                cwd: None,
+                command: vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    format!("node {node_script}"),
+                ],
+                virtual_port: 3000,
+                extra_virtual_ports: vec![42069],
+                real_port: None,
+                idle_timeout_secs: 0,
+                spoof_localhost: Some(true),
+                env,
+                start_now: true,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("failed to start {wt}: {e}"));
+    }
+
+    let bun_wts = ["bun-a", "bun-b"];
+    for wt in bun_wts {
+        let mut env = HashMap::new();
+        env.insert("TEST_WT_NAME".to_string(), wt.to_string());
+        env.insert("TEST_VIRTUAL_PORT".to_string(), "3000".to_string());
+
+        h.state
+            .register_worktree(RegisterWorktreeRequest {
+                name: wt.to_string(),
+                repo: Some("anara".to_string()),
+                cwd: None,
+                command: vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    format!("bun {bun_script}"),
+                ],
+                virtual_port: 3000,
+                extra_virtual_ports: vec![],
+                real_port: None,
+                idle_timeout_secs: 0,
+                spoof_localhost: Some(true),
+                env,
+                start_now: true,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("failed to start {wt}: {e}"));
+    }
+
+    // 1A. Verify EVERY server (all 4 Node + 2 Bun) thinks it bound port 3000 AND SSR self-fetch hits ONLY itself!
+    for wt in ["node-a", "node-b", "node-c", "node-d", "bun-a", "bun-b"] {
+        let host = format!("{wt}.anara.localhost");
+        let resp = h.get_host(&host, "/whoami").await;
+        let status = resp.status();
+        let text = resp.text().await.unwrap();
+        assert_eq!(status, 200, "whoami for {wt} returned {status}: {text}");
+        let who: serde_json::Value = serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("whoami json for {wt}: {e}; body={text:?}"));
+        assert_eq!(who["wt"], wt);
+        assert_eq!(who["reported_port"], 3000, "getsockname must spoof :3000 for {wt}");
+
+        let ssr: serde_json::Value = h
+            .get_host(&host, "/ssr-self")
+            .await
+            .json()
+            .await
+            .expect("ssr json");
+        assert_eq!(ssr["caller"], wt);
+        assert_eq!(
+            ssr["ssr_hit"], wt,
+            "SSR fetch(http://localhost:3000) inside {wt} MUST hit {wt}, never another worktree"
+        );
+        assert_eq!(ssr["reported_port"], 3000);
+    }
+
+    // 1B. Verify Host, Origin, Referer, X-Forwarded-Host, X-Forwarded-Proto, CORS, and Location rewriting.
+    let public_origin = format!("http://node-a.anara.localhost:{}", h.proxy_port);
+    let resp = h
+        .get_host_with_headers(
+            "node-a.anara.localhost",
+            "/inspect-headers",
+            &[
+                ("Origin", &public_origin),
+                ("Referer", &format!("{public_origin}/settings/auth")),
+                ("X-Forwarded-Host", "node-a.anara.localhost:3000"),
+            ],
+        )
+        .await;
+    assert_eq!(
+        resp.headers()
+            .get("access-control-allow-origin")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        public_origin
+    );
+    let hdrs: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(hdrs["host"], "localhost:3000");
+    assert_eq!(hdrs["origin"], "http://localhost:3000");
+    assert_eq!(hdrs["referer"], "http://localhost:3000/settings/auth");
+    assert_eq!(hdrs["x_forwarded_host"], "localhost:3000");
+    assert_eq!(hdrs["x_forwarded_proto"], "http");
+    assert_eq!(hdrs["x_wt_worktree"], "node-a");
+
+    let redir = h.get_host("node-b.anara.localhost", "/redirect-local").await;
+    assert_eq!(redir.status(), 302);
+    assert_eq!(
+        redir.headers().get("location").unwrap().to_str().unwrap(),
+        format!("http://node-b.anara.localhost:{}/after-redirect?from=node-b", h.proxy_port)
+    );
+
+    // 1C. Verify real WebSocket Upgrade + bidirectional echo through proxy!
+    let mut ws_stream = TcpStream::connect(("127.0.0.1", h.proxy_port))
+        .await
+        .expect("ws tcp connect");
+    let ws_req = format!(
+        "GET /hmr HTTP/1.1\r\n\
+         Host: node-c.anara.localhost:{}\r\n\
+         Origin: http://node-c.anara.localhost:{}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n",
+        h.proxy_port, h.proxy_port
+    );
+    ws_stream.write_all(ws_req.as_bytes()).await.unwrap();
+    let mut hdr_buf = vec![0u8; 512];
+    let n = ws_stream.read(&mut hdr_buf).await.unwrap();
+    let hdr_str = String::from_utf8_lossy(&hdr_buf[..n]);
+    assert!(
+        hdr_str.starts_with("HTTP/1.1 101"),
+        "expected 101 Switching Protocols, got: {hdr_str}"
+    );
+    // Send a masked RFC 6455 client text frame: "ping-hmr"
+    let payload = b"ping-hmr";
+    let mask = [0x11u8, 0x22, 0x33, 0x44];
+    let mut frame = vec![0x81u8, 0x80 | (payload.len() as u8)];
+    frame.extend_from_slice(&mask);
+    for (i, b) in payload.iter().enumerate() {
+        frame.push(b ^ mask[i % 4]);
+    }
+    ws_stream.write_all(&frame).await.unwrap();
+    let mut echo_buf = vec![0u8; 256];
+    let en = ws_stream.read(&mut echo_buf).await.unwrap();
+    assert!(en > 2);
+    let len = (echo_buf[1] & 0x7f) as usize;
+    let echoed = String::from_utf8_lossy(&echo_buf[2..2 + len]);
+    assert_eq!(echoed, "ws:node-c:localhost:3000:ping-hmr");
+
+    // 1D. Verify CONCURRENT OAuth callback round-trip via hardcoded bare `http://localhost:<proxy>/api/better-auth/callback/google`!
+    // Also link node-a -> node-d so we verify OAuth session syncs across Cookie Graph too!
+    h.state.cookie_graph.write().await.add_link(
+        "node-a".into(),
+        "node-d".into(),
+        false,
+        Some(false),
+        CookieFilter::default(),
+    );
+
+    let start_a = h
+        .get_host(
+            "node-a.anara.localhost",
+            &format!("/oauth/start?state=st_alpha&proxy_port={}", h.proxy_port),
+        )
+        .await;
+    assert_eq!(start_a.status(), 302);
+    assert!(start_a
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("https://accounts.google.com/"));
+
+    let start_b = h
+        .get_host(
+            "node-b.anara.localhost",
+            &format!("/oauth/start?state=st_beta&proxy_port={}", h.proxy_port),
+        )
+        .await;
+    assert_eq!(start_b.status(), 302);
+
+    // Simulated Google redirects browser to BARE localhost (zero cookies sent by browser to bare localhost!)
+    let cb_a = h
+        .get_host(
+            "localhost",
+            "/api/better-auth/callback/google?code=g_a&state=st_alpha",
+        )
+        .await;
+    assert_eq!(cb_a.status(), 302);
+    assert_eq!(
+        cb_a.headers().get("location").unwrap().to_str().unwrap(),
+        format!("http://node-a.anara.localhost:{}/dashboard?authed=node-a", h.proxy_port)
+    );
+
+    let cb_b = h
+        .get_host(
+            "localhost",
+            "/api/better-auth/callback/google?code=g_b&state=st_beta",
+        )
+        .await;
+    assert_eq!(cb_b.status(), 302);
+    assert_eq!(
+        cb_b.headers().get("location").unwrap().to_str().unwrap(),
+        format!("http://node-b.anara.localhost:{}/dashboard?authed=node-b", h.proxy_port)
+    );
+
+    // Browser lands on node-a.anara.localhost/dashboard -> receives session cookie automatically!
+    let dash_a_resp = h.get_host("node-a.anara.localhost", "/dashboard").await;
+    let dash_a_set_cookies: Vec<String> = dash_a_resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .collect();
+    assert!(
+        dash_a_set_cookies
+            .iter()
+            .any(|s| s.contains("better-auth.session_token=oauth_sess_node-a_st_alpha")),
+        "browser on node-a must receive Set-Cookie on redirect landing: {dash_a_set_cookies:?}"
+    );
+    let dash_a: serde_json::Value = dash_a_resp.json().await.unwrap();
+    assert_eq!(dash_a["session"], "oauth_sess_node-a_st_alpha");
+
+    // Linked peer node-d ALSO got node-a's OAuth session!
+    let dash_d: serde_json::Value = h
+        .get_host("node-d.anara.localhost", "/dashboard")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dash_d["session"], "oauth_sess_node-a_st_alpha");
+
+    // node-b got its OWN OAuth session (zero cross-talk!)
+    let dash_b: serde_json::Value = h
+        .get_host("node-b.anara.localhost", "/dashboard")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dash_b["session"], "oauth_sess_node-b_st_beta");
+
+    // Verify /__wt/status JSON introspection works cleanly.
+    let status_json: serde_json::Value = h
+        .get_host("localhost", "/__wt/status")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_json["worktrees"].as_array().unwrap().len(), 6);
+    assert!(status_json["metrics"]["oauth_callbacks_routed"].as_u64().unwrap() >= 2);
+    assert!(status_json["metrics"]["websocket_upgrades"].as_u64().unwrap() >= 1);
+
+    h.shutdown().await;
+}
+
+/// Proof Gate 2:
+/// Full end-to-end HTTP cookie-sharing graph test across 4 real Node.js worktrees (a, b, c, d):
+/// - Isolated mode
+/// - Pairwise groups (a<->b, c<->d) + logout propagation
+/// - Chain (a<->c, c<->d) in BOTH non-transitive AND transitive modes
+/// - __Host-session, HttpOnly, SameSite=Lax, Domain= stripping, --only/--exclude filters
+#[tokio::test]
+async fn proof_gate_2_cookie_graph_all_topologies_e2e() {
+    let h = TestHarness::start().await;
+    let node_script = TestHarness::script_path("node_server.mjs");
+
+    for wt in ["a", "b", "c", "d"] {
+        let mut env = HashMap::new();
+        env.insert("TEST_WT_NAME".to_string(), wt.to_string());
+        env.insert("TEST_VIRTUAL_PORT".to_string(), "3000".to_string());
+        h.state
+            .register_worktree(RegisterWorktreeRequest {
+                name: wt.to_string(),
+                repo: Some("anara".to_string()),
+                cwd: None,
+                command: vec!["node".to_string(), node_script.clone()],
+                virtual_port: 3000,
+                extra_virtual_ports: vec![],
+                real_port: None,
+                idle_timeout_secs: 0,
+                spoof_localhost: Some(true),
+                env,
+                start_now: true,
+            })
+            .await
+            .unwrap();
+    }
+
+    let ctrl_base = format!("http://127.0.0.1:{}", h.control_port);
+
+    // --- 2A. Isolated mode (default) ---
+    let set_resp = h
+        .get_host(
+            "a.anara.localhost",
+            "/set-cookie?name=session&value=isoA&domain=.anara.local.anara.localhost",
+        )
+        .await;
+    let sc_hdr = set_resp
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        !sc_hdr.to_ascii_lowercase().contains("domain="),
+        "Domain= must be stripped for host-only isolation: {sc_hdr}"
+    );
+
+    let a_c: serde_json::Value = h.get_host("a.anara.localhost", "/inspect-headers").await.json().await.unwrap();
+    let b_c: serde_json::Value = h.get_host("b.anara.localhost", "/inspect-headers").await.json().await.unwrap();
+    assert_eq!(a_c["cookies"]["session"], "isoA");
+    assert!(b_c["cookies"]["session"].is_null());
+
+    // Clear jars before next topology test
+    for wt in ["a", "b", "c", "d"] {
+        h.client
+            .delete(format!("{ctrl_base}/api/cookies/jar/{wt}"))
+            .send()
+            .await
+            .unwrap();
+    }
+
+    // --- 2B. Pairwise groups: A<->B and C<->D via live Control API ---
+    h.client
+        .post(format!("{ctrl_base}/api/cookies/group"))
+        .json(&serde_json::json!({ "name": "ab", "members": ["a", "b"] }))
+        .send()
+        .await
+        .unwrap();
+    h.client
+        .post(format!("{ctrl_base}/api/cookies/group"))
+        .json(&serde_json::json!({ "name": "cd", "members": ["c", "d"] }))
+        .send()
+        .await
+        .unwrap();
+
+    h.get_host("a.anara.localhost", "/set-cookie?name=session&value=tokAB").await;
+    let b_resp = h.get_host("b.anara.localhost", "/inspect-headers").await;
+    // B's browser must also receive Set-Cookie to stay in sync
+    assert!(b_resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .any(|v| v.to_str().unwrap().contains("session=tokAB")));
+    let b_json: serde_json::Value = b_resp.json().await.unwrap();
+    let c_json: serde_json::Value = h.get_host("c.anara.localhost", "/inspect-headers").await.json().await.unwrap();
+    let d_json: serde_json::Value = h.get_host("d.anara.localhost", "/inspect-headers").await.json().await.unwrap();
+    assert_eq!(b_json["cookies"]["session"], "tokAB");
+    assert!(c_json["cookies"]["session"].is_null());
+    assert!(d_json["cookies"]["session"].is_null());
+
+    // Logout on B propagates deletion to A EVEN IF A's browser still sends stale `Cookie: session=tokAB`!
+    h.get_host("b.anara.localhost", "/logout?name=session").await;
+    let a_after_logout = h
+        .get_host_with_headers(
+            "a.anara.localhost",
+            "/inspect-headers",
+            &[("Cookie", "session=tokAB; client_pref=dark")],
+        )
+        .await;
+    assert!(a_after_logout
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .any(|v| {
+            let s = v.to_str().unwrap();
+            s.contains("session=") && s.contains("Max-Age=0")
+        }));
+    let a_json: serde_json::Value = a_after_logout.json().await.unwrap();
+    assert!(a_json["cookies"]["session"].is_null(), "deleted session must be stripped from upstream request");
+    assert_eq!(a_json["cookies"]["client_pref"], "dark", "unrelated browser cookies must be preserved");
+
+    // --- 2C. Chain A<->C and C<->D (NON-TRANSITIVE) ---
+    h.client
+        .post(format!("{ctrl_base}/api/cookies/mode"))
+        .json(&serde_json::json!({ "isolated": true, "transitive": false }))
+        .send()
+        .await
+        .unwrap();
+    for wt in ["a", "b", "c", "d"] {
+        h.client.delete(format!("{ctrl_base}/api/cookies/jar/{wt}")).send().await.unwrap();
+    }
+    h.client
+        .post(format!("{ctrl_base}/api/cookies/link"))
+        .json(&serde_json::json!({ "from": "a", "to": "c", "bidirectional": true, "transitive": false }))
+        .send()
+        .await
+        .unwrap();
+    h.client
+        .post(format!("{ctrl_base}/api/cookies/link"))
+        .json(&serde_json::json!({ "from": "c", "to": "d", "bidirectional": true, "transitive": false }))
+        .send()
+        .await
+        .unwrap();
+
+    // A sets cookie -> reaches C, NOT D!
+    h.get_host("a.anara.localhost", "/set-cookie?name=from_a&value=1").await;
+    let c_v: serde_json::Value = h.get_host("c.anara.localhost", "/inspect-headers").await.json().await.unwrap();
+    let d_v: serde_json::Value = h.get_host("d.anara.localhost", "/inspect-headers").await.json().await.unwrap();
+    assert_eq!(c_v["cookies"]["from_a"], "1");
+    assert!(d_v["cookies"]["from_a"].is_null(), "non-transitive A<->C<->D must NOT leak A -> D");
+
+    // C sets cookie -> reaches BOTH A and D!
+    h.get_host("c.anara.localhost", "/set-cookie?name=from_c&value=2").await;
+    let a_v: serde_json::Value = h.get_host("a.anara.localhost", "/inspect-headers").await.json().await.unwrap();
+    let d_v2: serde_json::Value = h.get_host("d.anara.localhost", "/inspect-headers").await.json().await.unwrap();
+    assert_eq!(a_v["cookies"]["from_c"], "2");
+    assert_eq!(d_v2["cookies"]["from_c"], "2");
+
+    // D sets cookie -> reaches C, NOT A!
+    h.get_host("d.anara.localhost", "/set-cookie?name=from_d&value=3").await;
+    let c_v2: serde_json::Value = h.get_host("c.anara.localhost", "/inspect-headers").await.json().await.unwrap();
+    let a_v2: serde_json::Value = h.get_host("a.anara.localhost", "/inspect-headers").await.json().await.unwrap();
+    assert_eq!(c_v2["cookies"]["from_d"], "3");
+    assert!(a_v2["cookies"]["from_d"].is_null(), "non-transitive A<->C<->D must NOT leak D -> A");
+
+    // --- 2D. Chain A<->C and C<->D (TRANSITIVE) + __Host- + filter edge cases ---
+    h.client
+        .post(format!("{ctrl_base}/api/cookies/mode"))
+        .json(&serde_json::json!({ "isolated": true, "transitive": true }))
+        .send()
+        .await
+        .unwrap();
+    for wt in ["a", "b", "c", "d"] {
+        h.client.delete(format!("{ctrl_base}/api/cookies/jar/{wt}")).send().await.unwrap();
+    }
+    h.client
+        .post(format!("{ctrl_base}/api/cookies/link"))
+        .json(&serde_json::json!({
+            "from": "a",
+            "to": "c",
+            "bidirectional": true,
+            "transitive": true,
+            "only": ["__Host-*", "better-auth.*"],
+            "exclude": ["*csrf*"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    h.client
+        .post(format!("{ctrl_base}/api/cookies/link"))
+        .json(&serde_json::json!({
+            "from": "c",
+            "to": "d",
+            "bidirectional": true,
+            "transitive": true,
+            "only": ["__Host-*", "better-auth.*"],
+            "exclude": ["*csrf*"]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let host_resp = h
+        .get_host(
+            "a.anara.localhost",
+            "/set-cookie?name=session&value=hostTok&host_prefix=1&domain=localhost",
+        )
+        .await;
+    let host_sc = host_resp.headers().get("set-cookie").unwrap().to_str().unwrap();
+    assert!(host_sc.starts_with("__Host-session=hostTok;"));
+    assert!(host_sc.contains("Path=/"));
+    assert!(host_sc.contains("Secure"));
+    assert!(host_sc.contains("HttpOnly"));
+    assert!(host_sc.contains("SameSite=Lax"));
+    assert!(!host_sc.to_ascii_lowercase().contains("domain="));
+
+    // Also set an excluded CSRF cookie on A — must NOT propagate
+    h.get_host("a.anara.localhost", "/set-cookie?name=better-auth.csrf_token&value=secret_csrf").await;
+
+    let d_trans: serde_json::Value = h.get_host("d.anara.localhost", "/inspect-headers").await.json().await.unwrap();
+    assert_eq!(
+        d_trans["cookies"]["__Host-session"], "hostTok",
+        "transitive chain A<->C<->D must sync __Host-session from A to D"
+    );
+    assert!(
+        d_trans["cookies"]["better-auth.csrf_token"].is_null(),
+        "excluded *csrf* cookie must NOT propagate"
+    );
+
+    // Logout __Host-session on D -> transitively deletes from C AND A!
+    h.get_host("d.anara.localhost", "/logout?name=__Host-session").await;
+    let a_gone: serde_json::Value = h
+        .get_host_with_headers(
+            "a.anara.localhost",
+            "/inspect-headers",
+            &[("Cookie", "__Host-session=hostTok")],
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(a_gone["cookies"]["__Host-session"].is_null());
+
+    h.shutdown().await;
+}
+
+/// Proof Gate 3:
+/// Lazy wake-on-request (with single-flight concurrent fan-in) + automatic idle sleep + clean re-wake!
+#[tokio::test]
+async fn proof_gate_3_lazy_wake_and_auto_sleep() {
+    let h = TestHarness::start().await;
+    let node_script = TestHarness::script_path("node_server.mjs");
+
+    let mut env = HashMap::new();
+    env.insert("TEST_WT_NAME".to_string(), "lazy-wt".to_string());
+    env.insert("TEST_VIRTUAL_PORT".to_string(), "3000".to_string());
+
+    let snap = h
+        .state
+        .register_worktree(RegisterWorktreeRequest {
+            name: "lazy-wt".to_string(),
+            repo: Some("anara".to_string()),
+            cwd: None,
+            command: vec!["node".to_string(), node_script],
+            virtual_port: 3000,
+            extra_virtual_ports: vec![],
+            real_port: None,
+            idle_timeout_secs: 2,
+            spoof_localhost: Some(true),
+            env,
+            start_now: false, // Starts asleep!
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(snap.status, WorktreeStatus::Sleeping);
+    assert_eq!(snap.pid, None);
+
+    // Fire 5 concurrent HTTP requests while sleeping -> single-flight wakes ONCE and serves ALL 5!
+    let mut futs = Vec::new();
+    for _ in 0..5 {
+        let client = h.client.clone();
+        let port = h.proxy_port;
+        futs.push(tokio::spawn(async move {
+            let r = client
+                .get(format!("http://127.0.0.1:{port}/whoami"))
+                .header("Host", format!("lazy-wt.anara.localhost:{port}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200);
+            r.json::<serde_json::Value>().await.unwrap()
+        }));
+    }
+    for f in futs {
+        let val = f.await.unwrap();
+        assert_eq!(val["wt"], "lazy-wt");
+        assert_eq!(val["reported_port"], 3000);
+    }
+
+    let after_wake = h.state.status_snapshot().await;
+    assert_eq!(after_wake.metrics.wakes_total, 1, "concurrent requests must single-flight to 1 wake");
+    let wt_snap = after_wake
+        .worktrees
+        .iter()
+        .find(|w| w.name == "lazy-wt")
+        .unwrap();
+    assert_eq!(wt_snap.status, WorktreeStatus::Running);
+    let pid = wt_snap.pid.expect("running worktree must have pid");
+
+    // Wait for idle reaper (idle_timeout_secs = 2s, reaper interval = 1s)
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let st = h.state.status_snapshot().await;
+        let w = st.worktrees.iter().find(|w| w.name == "lazy-wt").unwrap();
+        if w.status == WorktreeStatus::Sleeping {
+            assert_eq!(w.pid, None);
+            assert!(st.metrics.sleeps_total >= 1);
+            // Verify OS process is genuinely gone!
+            let alive = unsafe { libc::kill(pid as i32, 0) } == 0;
+            assert!(!alive, "sleeping worktree process {pid} must be terminated");
+            break;
+        }
+        assert!(Instant::now() < deadline, "worktree failed to auto-sleep within 6s");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    // Hit it again -> seamlessly re-wakes!
+    let rewoke: serde_json::Value = h
+        .get_host("lazy-wt.anara.localhost", "/whoami")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rewoke["wt"], "lazy-wt");
+    assert_eq!(h.state.status_snapshot().await.metrics.wakes_total, 2);
+
+    h.shutdown().await;
+}
+
+/// Proof Gate 4:
+/// Exercise the compiled `wt-host` CLI binary (`daemon`, `run`, `status --json`, `cookie link`)
+/// with two simultaneous `wt-host run` foreground processes BOTH hardcoding port 3000.
+#[tokio::test]
+async fn proof_gate_4_cli_binary_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_wt-host");
+    let node_script = TestHarness::script_path("node_server.mjs");
+
+    // Find two free ports for daemon proxy + control
+    let p_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = p_l.local_addr().unwrap().port();
+    drop(p_l);
+    let c_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ctrl_port = c_l.local_addr().unwrap().port();
+    drop(c_l);
+    let range_start = HARNESS_PORT_BASE.fetch_add(200, Ordering::Relaxed);
+    let ctrl_url = format!("http://127.0.0.1:{ctrl_port}");
+
+    let mut daemon = tokio::process::Command::new(bin)
+        .args([
+            "daemon",
+            "--repo",
+            "anara",
+            "--port",
+            &proxy_port.to_string(),
+            "--control-port",
+            &ctrl_port.to_string(),
+            "--port-range-start",
+            &range_start.to_string(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn wt-host daemon");
+
+    let client = reqwest::Client::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if client.get(format!("{ctrl_url}/api/health")).send().await.is_ok() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "daemon did not become healthy");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Launch two simultaneous `wt-host run` child servers BOTH hardcoding port 3000!
+    let mut run_a = tokio::process::Command::new(bin)
+        .args([
+            "--control",
+            &ctrl_url,
+            "run",
+            "--worktree",
+            "cli-a",
+            "--",
+            "node",
+            &node_script,
+        ])
+        .env("TEST_WT_NAME", "cli-a")
+        .env("TEST_VIRTUAL_PORT", "3000")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn wt-host run cli-a");
+
+    let mut run_b = tokio::process::Command::new(bin)
+        .args([
+            "--control",
+            &ctrl_url,
+            "run",
+            "--worktree",
+            "cli-b",
+            "--",
+            "node",
+            &node_script,
+        ])
+        .env("TEST_WT_NAME", "cli-b")
+        .env("TEST_VIRTUAL_PORT", "3000")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn wt-host run cli-b");
+
+    // Wait until both cli-a and cli-b answer through the proxy
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let ra = client
+            .get(format!("http://127.0.0.1:{proxy_port}/whoami"))
+            .header("Host", format!("cli-a.anara.localhost:{proxy_port}"))
+            .send()
+            .await;
+        let rb = client
+            .get(format!("http://127.0.0.1:{proxy_port}/whoami"))
+            .header("Host", format!("cli-b.anara.localhost:{proxy_port}"))
+            .send()
+            .await;
+        if let (Ok(a), Ok(b)) = (ra, rb) {
+            if a.status() == 200 && b.status() == 200 {
+                let ja: serde_json::Value = a.json().await.unwrap();
+                let jb: serde_json::Value = b.json().await.unwrap();
+                assert_eq!(ja["wt"], "cli-a");
+                assert_eq!(ja["reported_port"], 3000);
+                assert_eq!(ja["env_worktree"], "cli-a");
+                assert_eq!(jb["wt"], "cli-b");
+                assert_eq!(jb["reported_port"], 3000);
+                assert_eq!(jb["env_worktree"], "cli-b");
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "cli-a/cli-b failed to come up");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Use `wt-host cookie link` CLI to link cli-a <-> cli-b, then verify via `wt-host status --json`
+    let link_out = tokio::process::Command::new(bin)
+        .args([
+            "--control",
+            &ctrl_url,
+            "cookie",
+            "link",
+            "cli-a",
+            "cli-b",
+            "--both",
+        ])
+        .output()
+        .await
+        .expect("cookie link cli");
+    assert!(link_out.status.success(), "cookie link failed: {:?}", link_out);
+
+    let status_out = tokio::process::Command::new(bin)
+        .args(["--control", &ctrl_url, "status", "--json"])
+        .output()
+        .await
+        .expect("status --json cli");
+    assert!(status_out.status.success());
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&status_out.stdout).expect("valid status json");
+    let wts = status_json["worktrees"].as_array().unwrap();
+    assert_eq!(wts.len(), 2);
+    let wt_a = wts.iter().find(|w| w["name"] == "cli-a").unwrap();
+    assert_eq!(wt_a["cookie_peers"], serde_json::json!(["cli-b"]));
+
+    let _ = run_a.kill().await;
+    let _ = run_b.kill().await;
+    let _ = daemon.kill().await;
+    let _ = run_a.wait().await;
+    let _ = run_b.wait().await;
+    let _ = daemon.wait().await;
+}
+

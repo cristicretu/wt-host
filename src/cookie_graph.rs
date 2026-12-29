@@ -1,0 +1,853 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Glob matching supporting `*` (0+ chars) and `?` (1 char).
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CookieFilter {
+    #[serde(default)]
+    pub only: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+impl CookieFilter {
+    pub fn matches(&self, cookie_name: &str) -> bool {
+        if !self.only.is_empty() && !self.only.iter().any(|pat| glob_match(pat, cookie_name)) {
+            return false;
+        }
+        if self.exclude.iter().any(|pat| glob_match(pat, cookie_name)) {
+            return false;
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CookieEdge {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub transitive: Option<bool>,
+    #[serde(default)]
+    pub filter: CookieFilter,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CookieGroup {
+    pub name: String,
+    pub members: BTreeSet<String>,
+    #[serde(default)]
+    pub filter: CookieFilter,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredCookie {
+    pub name: String,
+    pub value: String,
+    pub path: String,
+    pub http_only: bool,
+    pub secure: bool,
+    pub same_site: Option<String>,
+    pub partitioned: bool,
+    pub max_age: Option<i64>,
+    pub expires_raw: Option<String>,
+    pub expires_at_secs: Option<u64>,
+    pub deleted: bool,
+    pub version: u64,
+    pub source_worktree: String,
+    /// True when synced from a peer (or OAuth callback) and not yet emitted via Set-Cookie to this worktree's browser.
+    pub dirty_for_browser: bool,
+}
+
+impl StoredCookie {
+    pub fn is_expired(&self, now_secs: u64) -> bool {
+        if self.deleted {
+            return true;
+        }
+        if let Some(ma) = self.max_age {
+            if ma <= 0 {
+                return true;
+            }
+        }
+        if let Some(exp) = self.expires_at_secs {
+            if exp <= now_secs {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn path_matches(&self, req_path: &str) -> bool {
+        if self.path.is_empty() || self.path == "/" {
+            return true;
+        }
+        if req_path == self.path {
+            return true;
+        }
+        if self.path.ends_with('/') {
+            req_path.starts_with(&self.path)
+        } else {
+            req_path.starts_with(&self.path)
+                && req_path.as_bytes().get(self.path.len()) == Some(&b'/')
+        }
+    }
+
+    /// Serialize as a host-only `Set-Cookie` header (intentionally omitting `Domain=`
+    /// so browsers never bleed cookies across worktree subdomains and `__Host-` stays valid).
+    pub fn to_set_cookie_header(&self) -> String {
+        let mut out = String::with_capacity(self.name.len() + self.value.len() + 64);
+        out.push_str(&self.name);
+        out.push('=');
+        if !self.deleted {
+            out.push_str(&self.value);
+        }
+
+        // __Host- cookies MUST have Path=/ and Secure and NO Domain.
+        let is_host_prefix = self.name.starts_with("__Host-");
+        let is_secure_prefix = self.name.starts_with("__Secure-");
+
+        if is_host_prefix {
+            out.push_str("; Path=/");
+        } else if !self.path.is_empty() {
+            out.push_str("; Path=");
+            out.push_str(&self.path);
+        }
+
+        if self.deleted {
+            out.push_str("; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+        } else {
+            if let Some(ma) = self.max_age {
+                out.push_str("; Max-Age=");
+                out.push_str(&ma.to_string());
+            }
+            if let Some(ref exp) = self.expires_raw {
+                out.push_str("; Expires=");
+                out.push_str(exp);
+            }
+        }
+
+        if self.http_only {
+            out.push_str("; HttpOnly");
+        }
+        if self.secure || is_host_prefix || is_secure_prefix {
+            out.push_str("; Secure");
+        }
+        if let Some(ref ss) = self.same_site {
+            out.push_str("; SameSite=");
+            out.push_str(ss);
+        }
+        if self.partitioned {
+            out.push_str("; Partitioned");
+        }
+
+        out
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CookieGraphSnapshot {
+    pub default_transitive: bool,
+    pub groups: Vec<CookieGroup>,
+    pub links: Vec<CookieEdge>,
+    pub jars: BTreeMap<String, Vec<CookieSummary>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CookieSummary {
+    pub name: String,
+    pub path: String,
+    pub deleted: bool,
+    pub http_only: bool,
+    pub secure: bool,
+    pub same_site: Option<String>,
+    pub version: u64,
+    pub source_worktree: String,
+    pub dirty_for_browser: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct CookieGraph {
+    pub default_transitive: bool,
+    pub groups: BTreeMap<String, CookieGroup>,
+    pub links: Vec<CookieEdge>,
+    /// worktree -> ((cookie_name, path) -> StoredCookie)
+    jars: HashMap<String, BTreeMap<(String, String), StoredCookie>>,
+    clock: u64,
+}
+
+impl CookieGraph {
+    pub fn new(default_transitive: bool) -> Self {
+        Self {
+            default_transitive,
+            groups: BTreeMap::new(),
+            links: Vec::new(),
+            jars: HashMap::new(),
+            clock: 0,
+        }
+    }
+
+    fn next_version(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    pub fn set_isolated(&mut self) {
+        self.groups.clear();
+        self.links.clear();
+    }
+
+    pub fn set_default_transitive(&mut self, transitive: bool) {
+        self.default_transitive = transitive;
+    }
+
+    pub fn upsert_group(&mut self, name: String, members: Vec<String>, filter: CookieFilter) {
+        let member_set: BTreeSet<String> = members.into_iter().collect();
+        self.groups.insert(
+            name.clone(),
+            CookieGroup {
+                name,
+                members: member_set,
+                filter,
+            },
+        );
+    }
+
+    pub fn remove_group(&mut self, name: &str) -> bool {
+        self.groups.remove(name).is_some()
+    }
+
+    pub fn add_link(
+        &mut self,
+        from: String,
+        to: String,
+        bidirectional: bool,
+        transitive: Option<bool>,
+        filter: CookieFilter,
+    ) {
+        self.upsert_directed_edge(from.clone(), to.clone(), transitive, filter.clone());
+        if bidirectional {
+            self.upsert_directed_edge(to, from, transitive, filter);
+        }
+    }
+
+    fn upsert_directed_edge(
+        &mut self,
+        from: String,
+        to: String,
+        transitive: Option<bool>,
+        filter: CookieFilter,
+    ) {
+        if from == to {
+            return;
+        }
+        if let Some(existing) = self
+            .links
+            .iter_mut()
+            .find(|e| e.from == from && e.to == to)
+        {
+            existing.transitive = transitive;
+            existing.filter = filter;
+        } else {
+            self.links.push(CookieEdge {
+                from,
+                to,
+                transitive,
+                filter,
+            });
+        }
+    }
+
+    pub fn remove_link(&mut self, from: &str, to: &str, bidirectional: bool) -> usize {
+        let before = self.links.len();
+        self.links.retain(|e| {
+            let match_fwd = e.from == from && e.to == to;
+            let match_rev = bidirectional && e.from == to && e.to == from;
+            !(match_fwd || match_rev)
+        });
+        before - self.links.len()
+    }
+
+    pub fn clear_jar(&mut self, worktree: &str) {
+        self.jars.remove(worktree);
+    }
+
+    /// Returns all peers that receive cookies from `worktree` (for agent introspection).
+    pub fn peers_for(&self, worktree: &str) -> Vec<String> {
+        let mut peers = BTreeSet::new();
+        // Direct group peers
+        for g in self.groups.values() {
+            if g.members.contains(worktree) {
+                for m in &g.members {
+                    if m != worktree {
+                        peers.insert(m.clone());
+                    }
+                }
+            }
+        }
+        // Graph link targets (ignoring cookie name filters for high-level topology display)
+        let mut queue = VecDeque::new();
+        let mut visited = HashSet::new();
+        visited.insert(worktree.to_string());
+        queue.push_back((worktree.to_string(), 0usize));
+
+        while let Some((curr, depth)) = queue.pop_front() {
+            for edge in &self.links {
+                if edge.from != curr {
+                    continue;
+                }
+                let is_trans = edge.transitive.unwrap_or(self.default_transitive);
+                if depth == 0 || is_trans {
+                    peers.insert(edge.to.clone());
+                    if is_trans && visited.insert(edge.to.clone()) {
+                        queue.push_back((edge.to.clone(), depth + 1));
+                    }
+                }
+            }
+            // If transitive traversal passes through a group, include group peers too.
+            if depth > 0 && self.default_transitive {
+                for g in self.groups.values() {
+                    if g.members.contains(&curr) {
+                        for m in &g.members {
+                            if m != worktree {
+                                peers.insert(m.clone());
+                                if visited.insert(m.clone()) {
+                                    queue.push_back((m.clone(), depth + 1));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        peers.into_iter().collect()
+    }
+
+    /// Compute exact propagation targets for a specific `cookie_name` written on `origin`.
+    pub fn propagation_targets(&self, origin: &str, cookie_name: &str) -> Vec<String> {
+        let mut targets = BTreeSet::new();
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        visited.insert(origin.to_string());
+        queue.push_back((origin.to_string(), 0usize));
+
+        while let Some((curr, depth)) = queue.pop_front() {
+            // 1. Groups containing `curr`
+            for g in self.groups.values() {
+                if g.members.contains(&curr) && g.filter.matches(cookie_name) {
+                    if depth == 0 || self.default_transitive {
+                        for m in &g.members {
+                            if m != origin {
+                                targets.insert(m.clone());
+                                if self.default_transitive && visited.insert(m.clone()) {
+                                    queue.push_back((m.clone(), depth + 1));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Explicit directed links from `curr`
+            for edge in &self.links {
+                if edge.from != curr || !edge.filter.matches(cookie_name) {
+                    continue;
+                }
+                let is_trans = edge.transitive.unwrap_or(self.default_transitive);
+                if depth == 0 {
+                    if edge.to != origin {
+                        targets.insert(edge.to.clone());
+                        if is_trans && visited.insert(edge.to.clone()) {
+                            queue.push_back((edge.to.clone(), depth + 1));
+                        }
+                    }
+                } else if is_trans && edge.to != origin {
+                    targets.insert(edge.to.clone());
+                    if visited.insert(edge.to.clone()) {
+                        queue.push_back((edge.to.clone(), depth + 1));
+                    }
+                }
+            }
+        }
+
+        targets.into_iter().collect()
+    }
+
+    /// Ingest a backend `Set-Cookie` header for `worktree`.
+    /// Returns the sanitized host-only `Set-Cookie` header to send to the browser.
+    /// If `mark_origin_dirty` is true (e.g., during an OAuth callback handled on bare `localhost:3000`
+    /// before redirecting back to `<wt>.<repo>.localhost:3000`), the origin worktree's jar entry
+    /// is also marked `dirty_for_browser = true` so the subdomain receives it on redirect!
+    pub fn ingest_set_cookie(
+        &mut self,
+        worktree: &str,
+        raw_header: &str,
+        mark_origin_dirty: bool,
+    ) -> Option<String> {
+        let now = now_unix_secs();
+        let mut parsed = parse_set_cookie(raw_header, now)?;
+        let version = self.next_version();
+        parsed.version = version;
+        parsed.source_worktree = worktree.to_string();
+        parsed.dirty_for_browser = mark_origin_dirty;
+
+        let sanitized = parsed.to_set_cookie_header();
+        let key = (parsed.name.clone(), parsed.path.clone());
+
+        self.jars
+            .entry(worktree.to_string())
+            .or_default()
+            .insert(key.clone(), parsed.clone());
+
+        // Propagate across Cookie Graph edges.
+        let targets = self.propagation_targets(worktree, &parsed.name);
+        for target in targets {
+            let jar = self.jars.entry(target).or_default();
+            let should_write = match jar.get(&key) {
+                Some(existing) => existing.version < version,
+                None => true,
+            };
+            if should_write {
+                let mut synced = parsed.clone();
+                synced.dirty_for_browser = true;
+                jar.insert(key.clone(), synced);
+            }
+        }
+
+        Some(sanitized)
+    }
+
+    /// Fast check to avoid locking/parsing work when a worktree has no stored cookies.
+    pub fn has_jar_entries(&self, worktree: &str) -> bool {
+        self.jars
+            .get(worktree)
+            .map(|j| !j.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Merge incoming browser `Cookie` header with `worktree`'s authoritative server-side jar.
+    /// Returns `Some(merged_cookie_header)` if any cookies should be sent upstream, or `None` if empty.
+    pub fn build_upstream_cookie_header(
+        &self,
+        worktree: &str,
+        req_path: &str,
+        browser_cookie_header: Option<&str>,
+    ) -> Option<String> {
+        let jar = self.jars.get(worktree);
+        if jar.map(|j| j.is_empty()).unwrap_or(true) {
+            return browser_cookie_header.map(|s| s.to_string());
+        }
+
+        let now = now_unix_secs();
+        // Preserve insertion order for browser cookies.
+        let mut ordered: Vec<(String, String)> = Vec::new();
+        if let Some(raw) = browser_cookie_header {
+            for part in raw.split(';') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    let k = k.trim().to_string();
+                    let v = v.trim().to_string();
+                    if let Some(slot) = ordered.iter_mut().find(|(ek, _)| ek == &k) {
+                        slot.1 = v;
+                    } else {
+                        ordered.push((k, v));
+                    }
+                }
+            }
+        }
+
+        // Apply jar entries whose path matches req_path (if multiple paths match same cookie name,
+        // longer/more specific path wins, tie-broken by higher version).
+        let mut best_per_name: HashMap<&str, &StoredCookie> = HashMap::new();
+        if let Some(jar) = jar {
+            for cookie in jar.values() {
+                if !cookie.path_matches(req_path) {
+                    continue;
+                }
+                match best_per_name.get(cookie.name.as_str()) {
+                    Some(prev) => {
+                        let more_specific = cookie.path.len() > prev.path.len();
+                        let same_path_newer =
+                            cookie.path.len() == prev.path.len() && cookie.version > prev.version;
+                        if more_specific || same_path_newer {
+                            best_per_name.insert(cookie.name.as_str(), cookie);
+                        }
+                    }
+                    None => {
+                        best_per_name.insert(cookie.name.as_str(), cookie);
+                    }
+                }
+            }
+        }
+
+        for (name, entry) in best_per_name {
+            if entry.deleted || entry.is_expired(now) {
+                ordered.retain(|(k, _)| k != name);
+            } else if let Some(slot) = ordered.iter_mut().find(|(k, _)| k == name) {
+                slot.1 = entry.value.clone();
+            } else {
+                ordered.push((entry.name.clone(), entry.value.clone()));
+            }
+        }
+
+        if ordered.is_empty() {
+            return None;
+        }
+
+        let joined = ordered
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Some(joined)
+    }
+
+    /// Collect any dirty synced cookies for `worktree` so the proxy can emit `Set-Cookie`
+    /// headers to sync the browser's jar/DevTools, skipping any `(name, path)` that the backend
+    /// already emitted in this exact response.
+    pub fn drain_dirty_set_cookies(
+        &mut self,
+        worktree: &str,
+        already_emitted_names: &HashSet<String>,
+    ) -> Vec<String> {
+        let Some(jar) = self.jars.get_mut(worktree) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for cookie in jar.values_mut() {
+            if cookie.dirty_for_browser {
+                cookie.dirty_for_browser = false;
+                if !already_emitted_names.contains(&cookie.name) {
+                    out.push(cookie.to_set_cookie_header());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn snapshot(&self) -> CookieGraphSnapshot {
+        let mut jars = BTreeMap::new();
+        for (wt, jar) in &self.jars {
+            let list = jar
+                .values()
+                .map(|c| CookieSummary {
+                    name: c.name.clone(),
+                    path: c.path.clone(),
+                    deleted: c.deleted,
+                    http_only: c.http_only,
+                    secure: c.secure,
+                    same_site: c.same_site.clone(),
+                    version: c.version,
+                    source_worktree: c.source_worktree.clone(),
+                    dirty_for_browser: c.dirty_for_browser,
+                })
+                .collect();
+            jars.insert(wt.clone(), list);
+        }
+
+        CookieGraphSnapshot {
+            default_transitive: self.default_transitive,
+            groups: self.groups.values().cloned().collect(),
+            links: self.links.clone(),
+            jars,
+        }
+    }
+}
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Parse an RFC 6265 `Set-Cookie` header string into a `StoredCookie`.
+pub fn parse_set_cookie(raw: &str, now_secs: u64) -> Option<StoredCookie> {
+    let mut parts = raw.split(';');
+    let first = parts.next()?.trim();
+    let (name, value) = first.split_once('=')?;
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let value = value.trim().to_string();
+
+    let mut path = "/".to_string();
+    let mut http_only = false;
+    let mut secure = false;
+    let mut same_site = None;
+    let mut partitioned = false;
+    let mut max_age: Option<i64> = None;
+    let mut expires_raw: Option<String> = None;
+    let mut expires_at_secs: Option<u64> = None;
+
+    for attr in parts {
+        let attr = attr.trim();
+        if attr.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = attr.split_once('=') {
+            let k_low = k.trim().to_ascii_lowercase();
+            let v = v.trim();
+            match k_low.as_str() {
+                "path" => {
+                    if !v.is_empty() {
+                        path = v.to_string();
+                    }
+                }
+                "max-age" => {
+                    if let Ok(n) = v.parse::<i64>() {
+                        max_age = Some(n);
+                    }
+                }
+                "expires" => {
+                    expires_raw = Some(v.to_string());
+                    expires_at_secs = parse_http_date_unix(v);
+                }
+                "samesite" => {
+                    let norm = match v.to_ascii_lowercase().as_str() {
+                        "strict" => "Strict",
+                        "lax" => "Lax",
+                        "none" => "None",
+                        _ => v,
+                    };
+                    same_site = Some(norm.to_string());
+                }
+                "domain" => {
+                    // Intentionally ignored so we always enforce host-only isolation
+                    // and handle cross-worktree sharing solely via the CookieGraph.
+                }
+                _ => {}
+            }
+        } else {
+            match attr.to_ascii_lowercase().as_str() {
+                "httponly" => http_only = true,
+                "secure" => secure = true,
+                "partitioned" => partitioned = true,
+                _ => {}
+            }
+        }
+    }
+
+    let deleted = match (max_age, expires_at_secs) {
+        (Some(ma), _) if ma <= 0 => true,
+        (_, Some(exp)) if exp <= now_secs => true,
+        _ => false,
+    };
+
+    Some(StoredCookie {
+        name,
+        value,
+        path,
+        http_only,
+        secure,
+        same_site,
+        partitioned,
+        max_age,
+        expires_raw,
+        expires_at_secs,
+        deleted,
+        version: 0,
+        source_worktree: String::new(),
+        dirty_for_browser: false,
+    })
+}
+
+/// Minimal RFC 7231 / RFC 1123 HTTP-date parser (e.g. `Thu, 01 Jan 1970 00:00:00 GMT`).
+/// Returns unix timestamp seconds so expired cookies are cleanly detected as deletions.
+fn parse_http_date_unix(s: &str) -> Option<u64> {
+    // Format: "Thu, 01 Jan 1970 00:00:00 GMT" or "Thu, 01-Jan-1970 00:00:00 GMT"
+    let cleaned = s.replace('-', " ");
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    if tokens.len() < 5 {
+        return None;
+    }
+    // Skip leading day-of-week token if it ends with ','
+    let idx = if tokens[0].ends_with(',') { 1 } else { 0 };
+    if tokens.len() < idx + 4 {
+        return None;
+    }
+    let day: i64 = tokens[idx].parse().ok()?;
+    let month: i64 = match tokens[idx + 1].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let mut year: i64 = tokens[idx + 2].parse().ok()?;
+    if year < 100 {
+        year += if year >= 70 { 1900 } else { 2000 };
+    }
+    let hms: Vec<&str> = tokens[idx + 3].split(':').collect();
+    if hms.len() != 3 {
+        return None;
+    }
+    let hour: i64 = hms[0].parse().ok()?;
+    let min: i64 = hms[1].parse().ok()?;
+    let sec: i64 = hms[2].parse().ok()?;
+
+    // Howard Hinnant's civil-from-days inverse (exact Gregorian days since 1970-01-01).
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let total = days * 86400 + hour * 3600 + min * 60 + sec;
+    if total <= 0 {
+        Some(0)
+    } else {
+        Some(total as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolated_mode_never_leaks() {
+        let mut g = CookieGraph::new(false);
+        g.ingest_set_cookie("a", "session=tokA; Path=/; HttpOnly; Domain=localhost", false);
+        assert_eq!(
+            g.build_upstream_cookie_header("a", "/", None).as_deref(),
+            Some("session=tokA")
+        );
+        assert_eq!(g.build_upstream_cookie_header("b", "/", None), None);
+    }
+
+    #[test]
+    fn pairwise_groups_share_within_group_only() {
+        let mut g = CookieGraph::new(false);
+        g.upsert_group("g1".into(), vec!["a".into(), "b".into()], CookieFilter::default());
+        g.upsert_group("g2".into(), vec!["c".into(), "d".into()], CookieFilter::default());
+
+        g.ingest_set_cookie("a", "session=tokAB; Path=/; HttpOnly", false);
+        assert_eq!(
+            g.build_upstream_cookie_header("b", "/", None).as_deref(),
+            Some("session=tokAB")
+        );
+        assert_eq!(g.build_upstream_cookie_header("c", "/", None), None);
+        assert_eq!(g.build_upstream_cookie_header("d", "/", None), None);
+
+        // Logout on b deletes on a
+        g.ingest_set_cookie("b", "session=; Path=/; Max-Age=0", false);
+        assert_eq!(
+            g.build_upstream_cookie_header("a", "/", Some("session=tokAB")),
+            None
+        );
+    }
+
+    #[test]
+    fn chain_non_transitive_vs_transitive() {
+        // Non-transitive: A <-> C and C <-> D
+        let mut g = CookieGraph::new(false);
+        g.add_link("a".into(), "c".into(), true, Some(false), CookieFilter::default());
+        g.add_link("c".into(), "d".into(), true, Some(false), CookieFilter::default());
+
+        g.ingest_set_cookie("a", "from_a=1; Path=/", false);
+        assert_eq!(g.build_upstream_cookie_header("c", "/", None).as_deref(), Some("from_a=1"));
+        assert_eq!(g.build_upstream_cookie_header("d", "/", None), None);
+
+        g.ingest_set_cookie("c", "from_c=2; Path=/", false);
+        assert!(g.build_upstream_cookie_header("a", "/", None).unwrap().contains("from_c=2"));
+        assert_eq!(g.build_upstream_cookie_header("d", "/", None).as_deref(), Some("from_c=2"));
+
+        g.ingest_set_cookie("d", "from_d=3; Path=/", false);
+        assert!(g.build_upstream_cookie_header("c", "/", None).unwrap().contains("from_d=3"));
+        assert!(!g.build_upstream_cookie_header("a", "/", None).unwrap().contains("from_d=3"));
+
+        // Transitive: A <-> C and C <-> D
+        let mut gt = CookieGraph::new(true);
+        gt.add_link("a".into(), "c".into(), true, Some(true), CookieFilter::default());
+        gt.add_link("c".into(), "d".into(), true, Some(true), CookieFilter::default());
+
+        gt.ingest_set_cookie("a", "ring=ok; Path=/", false);
+        assert_eq!(gt.build_upstream_cookie_header("c", "/", None).as_deref(), Some("ring=ok"));
+        assert_eq!(gt.build_upstream_cookie_header("d", "/", None).as_deref(), Some("ring=ok"));
+
+        // Logout on D deletes from C and A
+        gt.ingest_set_cookie("d", "ring=; Path=/; Max-Age=0", false);
+        assert_eq!(gt.build_upstream_cookie_header("a", "/", Some("ring=ok")), None);
+        assert_eq!(gt.build_upstream_cookie_header("c", "/", Some("ring=ok")), None);
+    }
+
+    #[test]
+    fn host_prefix_and_filter_edges() {
+        let mut g = CookieGraph::new(false);
+        g.add_link(
+            "a".into(),
+            "b".into(),
+            true,
+            Some(false),
+            CookieFilter {
+                only: vec!["better-auth.*".into(), "__Host-*".into()],
+                exclude: vec!["better-auth.csrf*".into()],
+            },
+        );
+
+        let sanitized = g
+            .ingest_set_cookie(
+                "a",
+                "__Host-session=s1; Path=/; Domain=localhost; HttpOnly; Secure; SameSite=Lax",
+                false,
+            )
+            .unwrap();
+        assert!(!sanitized.contains("Domain="));
+        assert!(sanitized.contains("Path=/"));
+        assert!(sanitized.contains("Secure"));
+        assert!(sanitized.contains("HttpOnly"));
+        assert!(sanitized.contains("SameSite=Lax"));
+
+        g.ingest_set_cookie("a", "better-auth.csrf_token=xyz; Path=/", false);
+        g.ingest_set_cookie("a", "better-auth.session_token=tok; Path=/", false);
+
+        let b_cookies = g.build_upstream_cookie_header("b", "/", None).unwrap();
+        assert!(b_cookies.contains("__Host-session=s1"));
+        assert!(b_cookies.contains("better-auth.session_token=tok"));
+        assert!(!b_cookies.contains("csrf_token"));
+    }
+}
