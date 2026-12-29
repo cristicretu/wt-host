@@ -3,5 +3,7 @@
 *.log
 .DS_Store
 npm/platforms/*/bin/
+npm/platforms/*/LICENSE
 npm/wt-host/README.md
+npm/wt-host/LICENSE
 node_modules/

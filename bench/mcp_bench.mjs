@@ -173,10 +173,8 @@ async function main() {
     }
     statusTimes.sort((a, b) => a - b);
 
-    // Measure stdio wt_worktree_info inside real git worktree (100 calls)
-    const worktreeDir = fs.existsSync("/Users/giga/.diri-odin/worktrees/anara-2fa41-7/apps/web")
-      ? "/Users/giga/.diri-odin/worktrees/anara-2fa41-7/apps/web"
-      : ROOT;
+    // Measure stdio wt_worktree_info inside git worktree (100 calls)
+    const worktreeDir = process.env.WT_BENCH_CWD || ROOT;
     const infoTimes = [];
     for (let i = 0; i < 100; i++) {
       const { dtMs, msg } = await stdioCall("tools/call", {

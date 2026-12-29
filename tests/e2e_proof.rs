@@ -1229,10 +1229,10 @@ async fn proof_gate_7_sip_absolute_path_node_guard_and_dns_limits() {
 
     // Verify RFC 1035 <= 63-char DNS label guarantee on very long branch names
     let long_a = wt_host::state::normalize_worktree_name(
-        "cristicretu/prd-5620-truncate-user-message-in-chat-with-show-more-expand",
+        "feat/issue-5620-truncate-user-message-in-chat-with-show-more-expand",
     );
     let long_b = wt_host::state::normalize_worktree_name(
-        "cristicretu/prd-5620-truncate-user-message-in-chat-with-show-more-collapse",
+        "feat/issue-5620-truncate-user-message-in-chat-with-show-more-collapse",
     );
     assert!(long_a.len() <= 63, "label exceeded 63 chars: {}", long_a.len());
     assert!(long_b.len() <= 63, "label exceeded 63 chars: {}", long_b.len());

@@ -1224,7 +1224,7 @@ impl DaemonState {
 }
 
 /// Normalize a branch or worktree name into a valid RFC 1035 DNS label (<= 63 chars).
-/// Long branch names (e.g. `cristicretu/prd-5620-truncate-user-message-in-chat-...`) are
+/// Long branch names (e.g. `feat/truncate-user-message-in-chat-with-show-more-expand-...`) are
 /// deterministically truncated to 56 chars + `-` + 6-hex-char FNV-1a hash so browsers never
 /// reject the subdomain.
 pub fn normalize_worktree_name(raw: &str) -> String {

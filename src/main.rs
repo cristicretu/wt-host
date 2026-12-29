@@ -11,7 +11,7 @@ use wt_host::control::{bind_control_listener, serve_control_api};
 use wt_host::git::detect_git_context;
 use wt_host::mcp::run_mcp_stdio;
 use wt_host::proxy::{bind_proxy_listener, ProxyServer};
-use wt_host::setup::{run_doctor, run_setup, uninstall_launch_agent, SetupOptions};
+use wt_host::setup::{run_doctor, run_init, run_setup, uninstall_launch_agent, SetupOptions};
 use wt_host::shim::ShimAssets;
 use wt_host::state::{default_runtime_dir, DaemonState, RegisterWorktreeRequest, StatusResponse};
 use wt_host::tls::{build_tls_acceptor, default_cert_dir, LocalCa};
@@ -175,24 +175,37 @@ enum Commands {
         action: TlsCommands,
     },
 
-    /// One-time machine setup: trust local HTTPS CA, install macOS LaunchAgent, and install agent SKILL.md
+    /// Generate a starter wt-host.toml at the repo root (auto-detects repo & framework ports)
+    Init {
+        /// Overwrite an existing wt-host.toml
+        #[arg(long)]
+        force: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// One-time machine setup: trust local HTTPS CA, install background service, install skills, and wire MCP
     Setup {
         /// Skip trusting the local HTTPS Root CA
         #[arg(long)]
         no_tls: bool,
-        /// Skip installing the macOS login LaunchAgent
+        /// Skip installing the login background service (macOS LaunchAgent / Linux systemd)
         #[arg(long)]
         no_daemon: bool,
         /// Skip installing agent SKILL.md into ~/.agents/skills and ~/.claude/skills
         #[arg(long)]
         no_skills: bool,
-        /// HTTP proxy port for LaunchAgent (default 3000)
+        /// Skip auto-wiring MCP config for installed clients (Claude Code / Cursor)
+        #[arg(long)]
+        no_mcp: bool,
+        /// HTTP proxy port for background service (default 3000)
         #[arg(long, default_value_t = 3000)]
         port: u16,
-        /// HTTPS/HTTP2 proxy port for LaunchAgent (default 3443)
+        /// HTTPS/HTTP2 proxy port for background service (default 3443)
         #[arg(long, default_value_t = 3443)]
         https_port: u16,
-        /// Control API port for LaunchAgent (default 47300)
+        /// Control API + shared MCP port for background service (default 47300)
         #[arg(long, default_value_t = 47300)]
         control_port: u16,
         /// Output machine-readable JSON
@@ -891,10 +904,30 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
         },
 
+        Commands::Init { force, json } => {
+            let cwd = std::env::current_dir().map_err(|e| format!("cannot read cwd: {e}"))?;
+            let report = run_init(&cwd, force)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!("Created {}", report.path);
+                println!(
+                    "  repo={} default_port={} extra_ports={:?} https_port={}",
+                    report.repo,
+                    report.default_virtual_port,
+                    report.extra_virtual_ports,
+                    report.https_port
+                );
+                println!("\nRun inside any worktree:\n  wt-host run -- pnpm dev");
+            }
+            Ok(())
+        }
+
         Commands::Setup {
             no_tls,
             no_daemon,
             no_skills,
+            no_mcp,
             port,
             https_port,
             control_port,
@@ -904,6 +937,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 trust_tls: !no_tls,
                 install_daemon: !no_daemon,
                 install_skills: !no_skills,
+                wire_mcp: !no_mcp,
                 proxy_port: port,
                 https_port,
                 control_port,
@@ -913,14 +947,14 @@ async fn run(cli: Cli) -> Result<(), String> {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
             } else {
                 println!("wt-host setup complete:");
-                println!("  binary: {}", report.binary);
-                println!("  shim:   {}", report.shim_lib);
+                println!("  binary:  {}", report.binary);
+                println!("  shim:    {}", report.shim_lib);
                 println!(
-                    "  CA:     {} (trusted={:?})",
+                    "  CA:      {} (trusted={:?})",
                     report.ca_cert, report.tls_trusted
                 );
-                if let Some(ref la) = report.launch_agent {
-                    println!("  daemon: LaunchAgent installed at {la}");
+                if let Some(ref svc) = report.service {
+                    println!("  service: {svc}");
                 }
                 if !report.installed_skills.is_empty() {
                     println!("  skills:");
@@ -928,8 +962,15 @@ async fn run(cli: Cli) -> Result<(), String> {
                         println!("    - {s}");
                     }
                 }
+                if !report.configured_mcp_clients.is_empty() {
+                    println!("  mcp auto-configured:");
+                    for c in &report.configured_mcp_clients {
+                        println!("    - {c}");
+                    }
+                }
                 println!(
-                    "\nAdd to your MCP config (Claude Code / Codex / Cursor / Diri):\n{}",
+                    "\nShared 1-daemon MCP endpoint: {}\nConfig for any other MCP client:\n{}",
+                    report.mcp_url,
                     serde_json::to_string_pretty(&report.mcp_config_snippet).unwrap()
                 );
             }

@@ -11,7 +11,7 @@ Use `wt-host` when working inside a git worktree whose dev server runs behind th
 
 When launched via `wt-host run` or `wt-host register`, check these env vars first:
 
-- `WT_HOST_URL`: Public URL for this worktree (e.g. `http://feat-auth.anara.localhost:3000`)
+- `WT_HOST_URL`: Public URL for this worktree (e.g. `http://feat-auth.myapp.localhost:3000`)
 - `WT_HOST_WORKTREE`: Current worktree slug (e.g. `feat-auth`)
 - `WT_HOST_COOKIE_PEERS`: Comma-separated worktrees sharing cookies with this worktree (empty = isolated)
 - `WT_HOST_CONTROL_URL`: Local HTTP control API (default `http://127.0.0.1:47300`)
@@ -40,7 +40,7 @@ curl -s http://localhost:3000/__wt/status
 # Auto-detects current git branch & repo, and auto-starts daemon if needed
 wt-host run -- pnpm dev
 
-# Multi-port (e.g. Anara web on :3000 + TanStack devtools on :42069)
+# Multi-port (e.g. Vite web on :3000 + TanStack devtools on :42069)
 wt-host run --map 42069 -- pnpm dev
 
 # Explicit worktree override or HTTPS/HTTP2 enabled on auto-start

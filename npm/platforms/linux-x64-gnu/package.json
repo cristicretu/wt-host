@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "description": "Prebuilt Linux x64 (glibc) binary for wt-host",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "os": [
     "linux"
   ],
@@ -13,6 +16,7 @@
     "glibc"
   ],
   "files": [
-    "bin/"
+    "bin/",
+    "LICENSE"
   ]
 }

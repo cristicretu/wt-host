@@ -1,8 +1,8 @@
-# Example wt-host.toml committed at your repo root.
+# Example wt-host.toml committed at your repo root (or generate via `wt-host init`).
 # `wt-host run -- pnpm dev` walks upward from any subdirectory (e.g. apps/web/)
 # to inherit `repo`, `default_virtual_port`, `extra_virtual_ports`, and `https_port`.
 
-repo = "anara"
+repo = "myapp"
 proxy_port = 3000
 https_port = 3443
 control_port = 47300
@@ -41,9 +41,9 @@ transitive = false
 
 # Example managed lazy worktree (sleeps after 300s idle -> 0 RAM/CPU; wakes on first HTTP hit)
 # [worktrees.feat-auth]
-# cwd = "/path/to/anara/.worktrees/feat-auth/apps/web"
+# cwd = "/path/to/repo/.worktrees/feat-auth/apps/web"
 # command = ["pnpm", "dev"]
 # virtual_port = 3000
-# extra_virtual_ports = [42069] # e.g. TanStack devtools eventBus port
+# extra_virtual_ports = [42069]
 # idle_timeout_secs = 300
 # auto_start = false

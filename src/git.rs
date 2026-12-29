@@ -208,25 +208,69 @@ mod tests {
     }
 
     #[test]
-    fn fast_git_matches_cli_on_real_linked_and_detached_worktrees() {
-        let candidates = [
-            "/Users/giga/fun/anara",
-            "/Users/giga/fun/anara/apps/web",
-            "/Users/giga/.diri-odin/worktrees/anara-2fa41-7/apps/web",
-            "/Users/giga/.diri-odin/worktrees/anara-1f6e8-3",
-            "/Users/giga/fun/anara/.claude/worktrees/agent-a14686de9edfd6342", // detached HEAD
-        ];
-        for p in candidates {
-            let path = Path::new(p);
-            if path.is_dir() {
-                let fast = detect_git_context_fast(path);
-                let cli = detect_git_context_cli(path);
-                assert_eq!(fast, cli, "worktree parity mismatch on {p}");
-                if let Some(ctx) = fast {
-                    assert_eq!(ctx.repo, "anara");
-                    assert!(ctx.worktree.len() <= 63);
-                }
-            }
+    fn fast_git_matches_cli_on_linked_and_detached_worktrees() {
+        let base = std::env::temp_dir().join(format!("wt-host-git-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let main_dir = base.join("sample-app");
+        fs::create_dir_all(main_dir.join("apps/web")).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git cmd");
+            assert!(
+                status.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&status.stderr)
+            );
+        };
+
+        run_git(&main_dir, &["init", "-b", "main"]);
+        fs::write(main_dir.join("apps/web/index.ts"), "export {};\n").unwrap();
+        run_git(&main_dir, &["add", "."]);
+        run_git(&main_dir, &["commit", "-m", "init"]);
+
+        let linked_branch = base.join("wt-feat-auth");
+        run_git(
+            &main_dir,
+            &["worktree", "add", "-b", "feat/auth-flow", &linked_branch.to_string_lossy()],
+        );
+
+        let detached_wt = base.join("wt-detached-qa");
+        run_git(
+            &main_dir,
+            &["worktree", "add", "--detach", &detached_wt.to_string_lossy()],
+        );
+
+        for dir in [
+            main_dir.clone(),
+            main_dir.join("apps/web"),
+            linked_branch.clone(),
+            linked_branch.join("apps/web"),
+            detached_wt.clone(),
+        ] {
+            let fast = detect_git_context_fast(&dir).expect("fast detect");
+            let cli = detect_git_context_cli(&dir).expect("cli detect");
+            assert_eq!(fast, cli, "parity mismatch on {}", dir.display());
+            assert_eq!(fast.repo, "sample-app");
         }
+
+        assert_eq!(
+            detect_git_context_fast(&linked_branch).unwrap().worktree,
+            "feat-auth-flow"
+        );
+        assert_eq!(
+            detect_git_context_fast(&detached_wt).unwrap().worktree,
+            "wt-detached-qa"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

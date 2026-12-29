@@ -1,9 +1,12 @@
 {
   "name": "wt-host",
   "version": "0.1.0",
-  "description": "Zero-port-collision localhost:3000 dev server router, HTTPS/HTTP2 proxy, MCP server, and cookie-sharing graph for git worktrees",
+  "description": "Zero-port-collision localhost:3000 dev server router, HTTPS/HTTP2 proxy, shared MCP server, and cookie-sharing graph for git worktrees",
   "license": "MIT",
   "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
   "bin": {
     "wt-host": "./bin/wt-host.js"
   },
@@ -19,7 +22,8 @@
     "bin/",
     "index.mjs",
     "index.d.ts",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=18"
