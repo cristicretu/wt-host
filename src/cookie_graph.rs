@@ -185,6 +185,28 @@ pub struct CookieGraphSnapshot {
     pub jars: BTreeMap<String, Vec<CookieSummary>>,
 }
 
+/// Zero-clone borrowed view of `CookieGraph` with identical JSON wire format to `CookieGraphSnapshot`.
+#[derive(Serialize)]
+pub struct BorrowedCookieGraphSnapshot<'a> {
+    pub default_transitive: bool,
+    pub groups: Vec<&'a CookieGroup>,
+    pub links: &'a [CookieEdge],
+    pub jars: BTreeMap<&'a str, Vec<BorrowedCookieSummary<'a>>>,
+}
+
+#[derive(Serialize)]
+pub struct BorrowedCookieSummary<'a> {
+    pub name: &'a str,
+    pub path: &'a str,
+    pub deleted: bool,
+    pub http_only: bool,
+    pub secure: bool,
+    pub same_site: Option<&'a str>,
+    pub version: u64,
+    pub source_worktree: &'a str,
+    pub dirty_for_browser: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CookieSummary {
     pub name: String,
@@ -641,6 +663,35 @@ impl CookieGraph {
             default_transitive: self.default_transitive,
             groups: self.groups.values().cloned().collect(),
             links: self.links.clone(),
+            jars,
+        }
+    }
+
+    /// Borrowed zero-String-clone snapshot with byte-for-byte identical JSON wire format.
+    pub fn borrowed_snapshot(&self) -> BorrowedCookieGraphSnapshot<'_> {
+        let mut jars = BTreeMap::new();
+        for (wt, jar) in &self.jars {
+            let list = jar
+                .values()
+                .map(|c| BorrowedCookieSummary {
+                    name: &c.name,
+                    path: &c.path,
+                    deleted: c.deleted,
+                    http_only: c.http_only,
+                    secure: c.secure,
+                    same_site: c.same_site.as_deref(),
+                    version: c.version,
+                    source_worktree: &c.source_worktree,
+                    dirty_for_browser: c.dirty_for_browser,
+                })
+                .collect();
+            jars.insert(wt.as_str(), list);
+        }
+
+        BorrowedCookieGraphSnapshot {
+            default_transitive: self.default_transitive,
+            groups: self.groups.values().collect(),
+            links: &self.links,
             jars,
         }
     }

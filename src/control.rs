@@ -122,8 +122,16 @@ async fn handle_control(state: Arc<DaemonState>, req: Request<Incoming>) -> Resp
             .unwrap(),
         (Method::GET, "/api/health") => json_ok(&serde_json::json!({ "ok": true })),
         (Method::GET, "/api/status") => {
-            let snap = state.status_snapshot().await;
-            json_ok(&snap)
+            let mut buf = Vec::with_capacity(8192);
+            if state.write_status_json(&mut buf).await.is_ok() {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from(buf)))
+                    .unwrap()
+            } else {
+                json_err(StatusCode::INTERNAL_SERVER_ERROR, "status serialize error")
+            }
         }
         (Method::GET, "/api/cookies") => {
             let snap = state.cookie_graph.read().await.snapshot();

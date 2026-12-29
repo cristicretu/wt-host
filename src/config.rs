@@ -148,12 +148,27 @@ impl WtHostConfig {
     /// Lets `wt-host run -- pnpm dev` inside `apps/web/` inherit repo-level settings
     /// (such as `repo = "anara"` and `extra_virtual_ports = [42069]`) automatically.
     pub fn discover(start_dir: &Path) -> Option<(PathBuf, Self)> {
-        let mut cur = start_dir.canonicalize().ok().unwrap_or_else(|| start_dir.to_path_buf());
+        let cur = start_dir
+            .canonicalize()
+            .ok()
+            .unwrap_or_else(|| start_dir.to_path_buf());
+        Self::discover_bounded(&cur, None)
+    }
+
+    /// Walk upward from an already-canonical `start_dir`, stopping at `stop_at` (e.g. git toplevel)
+    /// to avoid unnecessary `stat()` calls on ancestor directories outside the repo.
+    pub fn discover_bounded(start_dir: &Path, stop_at: Option<&Path>) -> Option<(PathBuf, Self)> {
+        let mut cur = start_dir.to_path_buf();
         loop {
             let candidate = cur.join("wt-host.toml");
             if candidate.is_file() {
                 if let Ok(cfg) = Self::load(&candidate) {
                     return Some((candidate, cfg));
+                }
+            }
+            if let Some(boundary) = stop_at {
+                if cur == boundary {
+                    break;
                 }
             }
             if !cur.pop() {

@@ -1,5 +1,7 @@
 use crate::config::WtHostConfig;
-use crate::cookie_graph::{CookieFilter, CookieGraph, CookieGraphSnapshot, WorktreeJarView};
+use crate::cookie_graph::{
+    BorrowedCookieGraphSnapshot, CookieFilter, CookieGraph, CookieGraphSnapshot, WorktreeJarView,
+};
 use crate::oauth::{OAuthRouter, PendingOAuthSummary};
 use crate::persist::{
     default_state_path, load_state, save_state_atomic, PersistedState, PersistedWorktree,
@@ -229,6 +231,7 @@ impl WorktreeEntry {
 struct RouteTable {
     by_host: HashMap<String, Arc<WorktreeEntry>>,
     by_name: HashMap<String, Arc<WorktreeEntry>>,
+    ordered: Vec<Arc<WorktreeEntry>>,
 }
 
 pub struct DaemonMetrics {
@@ -256,10 +259,12 @@ pub struct DaemonState {
     pub proxy_port: u16,
     pub https_port: Option<u16>,
     pub control_port: u16,
+    pub control_url_str: String,
     pub spoof_localhost_default: bool,
     pub wake_timeout: Duration,
     pub default_worktree: RwLock<Option<String>>,
     pub state_path: Option<PathBuf>,
+    pub state_file_str: Option<String>,
     persist_dirty: AtomicBool,
     pub shim: ShimAssets,
     pub worktrees: RwLock<BTreeMap<String, Arc<WorktreeEntry>>>,
@@ -382,15 +387,20 @@ impl DaemonState {
             None
         };
 
+        let control_url_str = format!("http://127.0.0.1:{}", cfg.control_port);
+        let state_file_str = state_path.as_ref().map(|p| p.display().to_string());
+
         let state = Arc::new(Self {
             repo: cfg.repo,
             proxy_port: cfg.proxy_port,
             https_port: cfg.https_port,
             control_port: cfg.control_port,
+            control_url_str,
             spoof_localhost_default: cfg.spoof_localhost,
             wake_timeout: Duration::from_millis(cfg.wake_timeout_ms),
             default_worktree: RwLock::new(cfg.default_worktree),
             state_path,
+            state_file_str,
             persist_dirty: AtomicBool::new(false),
             shim,
             worktrees: RwLock::new(BTreeMap::new()),
@@ -502,19 +512,26 @@ impl DaemonState {
         let _ = save_state_atomic(path, &snapshot);
     }
 
+    #[inline]
     pub fn control_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.control_port)
+        self.control_url_str.clone()
     }
 
     fn rebuild_route_table(&self, wts: &BTreeMap<String, Arc<WorktreeEntry>>) {
         let mut by_host = HashMap::with_capacity(wts.len());
         let mut by_name = HashMap::with_capacity(wts.len());
+        let mut ordered = Vec::with_capacity(wts.len());
         for (k, entry) in wts {
             by_host.insert(entry.host_str.clone(), Arc::clone(entry));
             by_name.insert(k.clone(), Arc::clone(entry));
+            ordered.push(Arc::clone(entry));
         }
         if let Ok(mut guard) = self.routes.write() {
-            *guard = Arc::new(RouteTable { by_host, by_name });
+            *guard = Arc::new(RouteTable {
+                by_host,
+                by_name,
+                ordered,
+            });
         }
     }
 
@@ -1070,6 +1087,105 @@ impl DaemonState {
             requests_total: entry.requests_total.load(Ordering::Relaxed),
             last_activity_unix_ms: entry.last_activity_ms.load(Ordering::Relaxed),
         }
+    }
+
+    /// Serialize live `StatusResponse` JSON directly into `writer` from borrowed `&WorktreeEntry`
+    /// fields — zero per-worktree String/Vec clones and lock-free route-table read, producing
+    /// byte-for-byte identical JSON schema to `serde_json::to_writer(w, &self.status_snapshot().await)`.
+    pub async fn write_status_json<W: std::io::Write>(&self, writer: W) -> Result<(), serde_json::Error> {
+        #[derive(Serialize)]
+        struct BorrowedWorktree<'a> {
+            name: &'a str,
+            repo: &'a str,
+            host: &'a str,
+            public_url: &'a str,
+            https_url: Option<&'a str>,
+            status: WorktreeStatus,
+            virtual_port: u16,
+            real_port: u16,
+            port_map: &'a [(u16, u16)],
+            spoof_localhost: bool,
+            idle_timeout_secs: u64,
+            pid: Option<u32>,
+            cwd: Option<&'a str>,
+            command: &'a [String],
+            cookie_peers: Vec<String>,
+            active_connections: u64,
+            requests_total: u64,
+            last_activity_unix_ms: u64,
+        }
+
+        #[derive(Serialize)]
+        struct BorrowedStatus<'a> {
+            repo: &'a str,
+            proxy_port: u16,
+            https_port: Option<u16>,
+            control_port: u16,
+            control_url: &'a str,
+            state_file: Option<&'a str>,
+            default_worktree: Option<&'a str>,
+            metrics: DaemonMetricsSnapshot,
+            worktrees: Vec<BorrowedWorktree<'a>>,
+            cookies: BorrowedCookieGraphSnapshot<'a>,
+            pending_oauth: &'a [PendingOAuthSummary],
+        }
+
+        // O(1) Arc clone of immutable RouteTable — zero async lock on worktrees!
+        let table = self
+            .routes
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::new(RouteTable::default()));
+        let default_wt = self.default_worktree.read().await.clone();
+        let pending_oauth = self.oauth_router.lock().await.summaries();
+
+        let graph = self.cookie_graph.read().await;
+        let mut worktrees = Vec::with_capacity(table.ordered.len());
+        for e in &table.ordered {
+            let pid_val = e.pid.load(Ordering::Relaxed);
+            worktrees.push(BorrowedWorktree {
+                name: &e.name,
+                repo: &e.repo,
+                host: &e.host_str,
+                public_url: &e.public_origin_str,
+                https_url: e.https_origin_str.as_deref(),
+                status: e.status_fast(),
+                virtual_port: e.virtual_port,
+                real_port: e.real_port,
+                port_map: &e.port_map,
+                spoof_localhost: e.spoof_localhost,
+                idle_timeout_secs: e.idle_timeout_secs,
+                pid: if pid_val > 0 { Some(pid_val as u32) } else { None },
+                cwd: e.cwd.as_deref(),
+                command: &e.command,
+                cookie_peers: graph.peers_for(&e.name),
+                active_connections: e.active_connections.load(Ordering::Relaxed),
+                requests_total: e.requests_total.load(Ordering::Relaxed),
+                last_activity_unix_ms: e.last_activity_ms.load(Ordering::Relaxed),
+            });
+        }
+
+        let borrowed = BorrowedStatus {
+            repo: &self.repo,
+            proxy_port: self.proxy_port,
+            https_port: self.https_port,
+            control_port: self.control_port,
+            control_url: &self.control_url_str,
+            state_file: self.state_file_str.as_deref(),
+            default_worktree: default_wt.as_deref(),
+            metrics: DaemonMetricsSnapshot {
+                requests_total: self.metrics.requests_total.load(Ordering::Relaxed),
+                wakes_total: self.metrics.wakes_total.load(Ordering::Relaxed),
+                sleeps_total: self.metrics.sleeps_total.load(Ordering::Relaxed),
+                oauth_callbacks_routed: self.metrics.oauth_callbacks_routed.load(Ordering::Relaxed),
+                websocket_upgrades: self.metrics.websocket_upgrades.load(Ordering::Relaxed),
+            },
+            worktrees,
+            cookies: graph.borrowed_snapshot(),
+            pending_oauth: &pending_oauth,
+        };
+
+        serde_json::to_writer(writer, &borrowed)
     }
 
     pub async fn status_snapshot(&self) -> StatusResponse {

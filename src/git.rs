@@ -43,15 +43,14 @@ pub fn detect_git_context_fast(cwd: &Path) -> Option<GitWorktreeContext> {
         let raw = fs::read_to_string(&git_path).ok()?;
         let line = raw.lines().next()?.trim();
         let target = line.strip_prefix("gitdir:")?.trim();
-        let gd_raw = {
+        let gd = {
             let p = PathBuf::from(target);
             if p.is_absolute() {
-                p
+                clean_lexical_path(&p)
             } else {
-                toplevel.join(p)
+                clean_lexical_path(&toplevel.join(p))
             }
         };
-        let gd = gd_raw.canonicalize().unwrap_or(gd_raw);
 
         let commondir_file = gd.join("commondir");
         let cd = if let Ok(cd_raw) = fs::read_to_string(&commondir_file) {
@@ -60,8 +59,11 @@ pub fn detect_git_context_fast(cwd: &Path) -> Option<GitWorktreeContext> {
                 gd.clone()
             } else {
                 let p = PathBuf::from(rel);
-                let joined = if p.is_absolute() { p } else { gd.join(p) };
-                joined.canonicalize().unwrap_or(joined)
+                if p.is_absolute() {
+                    clean_lexical_path(&p)
+                } else {
+                    clean_lexical_path(&gd.join(p))
+                }
             }
         } else {
             gd.clone()
@@ -160,6 +162,21 @@ pub fn detect_git_context_cli(cwd: &Path) -> Option<GitWorktreeContext> {
         worktree,
         toplevel,
     })
+}
+
+fn clean_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn git_output(cwd: &Path, args: &[&str]) -> Option<String> {
