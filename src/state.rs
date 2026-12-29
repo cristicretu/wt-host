@@ -1,6 +1,9 @@
 use crate::config::WtHostConfig;
 use crate::cookie_graph::{CookieFilter, CookieGraph, CookieGraphSnapshot, WorktreeJarView};
 use crate::oauth::{OAuthRouter, PendingOAuthSummary};
+use crate::persist::{
+    default_state_path, load_state, save_state_atomic, PersistedState, PersistedWorktree,
+};
 use crate::shim::ShimAssets;
 use http::header::HeaderValue;
 use http::uri::Authority;
@@ -93,6 +96,7 @@ pub struct WorktreeSnapshot {
     pub repo: String,
     pub host: String,
     pub public_url: String,
+    pub https_url: Option<String>,
     pub status: WorktreeStatus,
     pub virtual_port: u16,
     pub real_port: u16,
@@ -121,8 +125,10 @@ pub struct DaemonMetricsSnapshot {
 pub struct StatusResponse {
     pub repo: String,
     pub proxy_port: u16,
+    pub https_port: Option<u16>,
     pub control_port: u16,
     pub control_url: String,
+    pub state_file: Option<String>,
     pub default_worktree: Option<String>,
     pub metrics: DaemonMetricsSnapshot,
     pub worktrees: Vec<WorktreeSnapshot>,
@@ -146,6 +152,8 @@ pub struct WorktreeEntry {
     pub host_str: String,
     pub public_origin_str: String,
     pub public_origin_hv: HeaderValue,
+    pub https_origin_str: Option<String>,
+    pub https_origin_hv: Option<HeaderValue>,
     pub virtual_host_str: String,
     pub virtual_host_hv: HeaderValue,
     pub virtual_origin_str: String,
@@ -246,10 +254,13 @@ impl Default for DaemonMetrics {
 pub struct DaemonState {
     pub repo: String,
     pub proxy_port: u16,
+    pub https_port: Option<u16>,
     pub control_port: u16,
     pub spoof_localhost_default: bool,
     pub wake_timeout: Duration,
     pub default_worktree: RwLock<Option<String>>,
+    pub state_path: Option<PathBuf>,
+    persist_dirty: AtomicBool,
     pub shim: ShimAssets,
     pub worktrees: RwLock<BTreeMap<String, Arc<WorktreeEntry>>>,
     routes: StdRwLock<Arc<RouteTable>>,
@@ -360,13 +371,27 @@ impl DaemonState {
             );
         }
 
+        let state_path = if cfg.persist {
+            Some(
+                cfg.state_file
+                    .as_ref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(default_state_path),
+            )
+        } else {
+            None
+        };
+
         let state = Arc::new(Self {
             repo: cfg.repo,
             proxy_port: cfg.proxy_port,
+            https_port: cfg.https_port,
             control_port: cfg.control_port,
             spoof_localhost_default: cfg.spoof_localhost,
             wake_timeout: Duration::from_millis(cfg.wake_timeout_ms),
             default_worktree: RwLock::new(cfg.default_worktree),
+            state_path,
+            persist_dirty: AtomicBool::new(false),
             shim,
             worktrees: RwLock::new(BTreeMap::new()),
             routes: StdRwLock::new(Arc::new(RouteTable::default())),
@@ -377,6 +402,104 @@ impl DaemonState {
         });
 
         Ok(state)
+    }
+
+    #[inline]
+    pub fn mark_persist_dirty(&self) {
+        if self.state_path.is_some() {
+            self.persist_dirty.store(true, Ordering::Release);
+        }
+    }
+
+    pub async fn restore_persisted_state(self: &Arc<Self>) -> Result<(), String> {
+        let Some(ref path) = self.state_path else {
+            return Ok(());
+        };
+        let Some(persisted) = load_state(path)? else {
+            return Ok(());
+        };
+
+        if self.default_worktree.read().await.is_none() && persisted.default_worktree.is_some() {
+            *self.default_worktree.write().await = persisted.default_worktree;
+        }
+
+        let affected = {
+            let mut graph = self.cookie_graph.write().await;
+            graph.import_persisted(persisted.cookies)
+        };
+
+        for wt in persisted.worktrees {
+            if wt.command.is_empty() {
+                continue;
+            }
+            let _ = self
+                .register_worktree(RegisterWorktreeRequest {
+                    name: wt.name,
+                    repo: Some(wt.repo),
+                    cwd: wt.cwd,
+                    command: wt.command,
+                    virtual_port: wt.virtual_port,
+                    extra_virtual_ports: wt.extra_virtual_ports,
+                    real_port: None,
+                    idle_timeout_secs: wt.idle_timeout_secs,
+                    spoof_localhost: Some(wt.spoof_localhost),
+                    env: wt.env,
+                    start_now: false,
+                })
+                .await;
+        }
+
+        if !affected.is_empty() {
+            let graph = self.cookie_graph.read().await;
+            self.refresh_jar_views_with_graph(&graph, &affected);
+        }
+
+        // Clear dirty flag set during restore so we don't immediately rewrite identical state.
+        self.persist_dirty.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    pub async fn flush_persisted_state(&self) {
+        let Some(ref path) = self.state_path else {
+            return;
+        };
+        if !self.persist_dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
+
+        let default_worktree = self.default_worktree.read().await.clone();
+        let cookies = self.cookie_graph.read().await.export_persisted();
+        let worktrees: Vec<PersistedWorktree> = self
+            .worktrees
+            .read()
+            .await
+            .values()
+            .filter(|e| !e.command.is_empty())
+            .map(|e| PersistedWorktree {
+                name: e.name.clone(),
+                repo: e.repo.clone(),
+                cwd: e.cwd.clone(),
+                command: e.command.clone(),
+                virtual_port: e.virtual_port,
+                extra_virtual_ports: e
+                    .port_map
+                    .iter()
+                    .skip(1)
+                    .map(|(vp, _)| *vp)
+                    .collect(),
+                idle_timeout_secs: e.idle_timeout_secs,
+                spoof_localhost: e.spoof_localhost,
+                env: e.env.clone(),
+            })
+            .collect();
+
+        let snapshot = PersistedState {
+            version: 1,
+            default_worktree,
+            cookies,
+            worktrees,
+        };
+        let _ = save_state_atomic(path, &snapshot);
     }
 
     pub fn control_url(&self) -> String {
@@ -414,6 +537,7 @@ impl DaemonState {
         let mut graph = self.cookie_graph.write().await;
         graph.clear_jar(&key);
         self.refresh_jar_views_with_graph(&graph, &[key]);
+        self.mark_persist_dirty();
     }
 
     pub async fn allocate_ports(
@@ -488,6 +612,16 @@ impl DaemonState {
         } else {
             format!("http://{host_str}:{}", self.proxy_port)
         };
+        let https_origin_str = self.https_port.map(|hp| {
+            if hp == 443 {
+                format!("https://{host_str}")
+            } else {
+                format!("https://{host_str}:{hp}")
+            }
+        });
+        let https_origin_hv = https_origin_str
+            .as_ref()
+            .and_then(|s| HeaderValue::from_str(s).ok());
         let virtual_host_str = format!("localhost:{}", req.virtual_port);
         let virtual_origin_str = format!("http://{virtual_host_str}");
 
@@ -509,6 +643,7 @@ impl DaemonState {
         };
         let initial_dirty = initial_jar_view.as_ref().map(|v| v.has_dirty).unwrap_or(false);
 
+        let is_managed = !req.command.is_empty();
         let entry = Arc::new(WorktreeEntry {
             name: name.clone(),
             repo,
@@ -523,6 +658,8 @@ impl DaemonState {
             host_str,
             public_origin_str,
             public_origin_hv,
+            https_origin_str,
+            https_origin_hv,
             virtual_host_str,
             virtual_host_hv,
             virtual_origin_str,
@@ -547,6 +684,9 @@ impl DaemonState {
             wts.insert(name.clone(), Arc::clone(&entry));
             self.rebuild_route_table(&wts);
         }
+        if is_managed {
+            self.mark_persist_dirty();
+        }
 
         if req.start_now && !entry.command.is_empty() {
             self.ensure_awake(&entry).await?;
@@ -566,10 +706,14 @@ impl DaemonState {
             r
         };
         if let Some(entry) = removed {
+            let was_managed = !entry.command.is_empty();
             self.stop_entry(&entry).await;
             let mut alloc = self.port_allocator.lock().await;
             for &(_, rp) in &entry.port_map {
                 alloc.release(rp);
+            }
+            if was_managed {
+                self.mark_persist_dirty();
             }
             return true;
         }
@@ -840,6 +984,9 @@ impl DaemonState {
                 let now = now_unix_ms();
                 CACHED_NOW_MS.store(now, Ordering::Relaxed);
                 ticks += 1;
+                if ticks % 5 == 0 {
+                    state.flush_persisted_state().await;
+                }
                 if ticks % 10 != 0 {
                     continue;
                 }
@@ -882,6 +1029,7 @@ impl DaemonState {
     }
 
     pub async fn shutdown_all(&self) {
+        self.flush_persisted_state().await;
         let entries: Vec<Arc<WorktreeEntry>> =
             self.worktrees.read().await.values().cloned().collect();
         for entry in entries {
@@ -898,6 +1046,7 @@ impl DaemonState {
             repo: entry.repo.clone(),
             host: entry.host_str.clone(),
             public_url: entry.public_origin_str.clone(),
+            https_url: entry.https_origin_str.clone(),
             status,
             virtual_port: entry.virtual_port,
             real_port: entry.real_port,
@@ -926,8 +1075,10 @@ impl DaemonState {
         StatusResponse {
             repo: self.repo.clone(),
             proxy_port: self.proxy_port,
+            https_port: self.https_port,
             control_port: self.control_port,
             control_url: self.control_url(),
+            state_file: self.state_path.as_ref().map(|p| p.display().to_string()),
             default_worktree: self.default_worktree.read().await.clone(),
             metrics: DaemonMetricsSnapshot {
                 requests_total: self.metrics.requests_total.load(Ordering::Relaxed),
@@ -943,6 +1094,10 @@ impl DaemonState {
     }
 }
 
+/// Normalize a branch or worktree name into a valid RFC 1035 DNS label (<= 63 chars).
+/// Long branch names (e.g. `cristicretu/prd-5620-truncate-user-message-in-chat-...`) are
+/// deterministically truncated to 56 chars + `-` + 6-hex-char FNV-1a hash so browsers never
+/// reject the subdomain.
 pub fn normalize_worktree_name(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_dash = false;
@@ -959,7 +1114,16 @@ pub fn normalize_worktree_name(raw: &str) -> String {
     while out.ends_with('-') {
         out.pop();
     }
-    out
+    if out.len() <= 63 {
+        return out;
+    }
+    let mut hash: u32 = 2166136261;
+    for b in out.as_bytes() {
+        hash ^= *b as u32;
+        hash = hash.wrapping_mul(16777619);
+    }
+    let prefix = out[..56].trim_end_matches('-');
+    format!("{prefix}-{:06x}", hash & 0x00ff_ffff)
 }
 
 #[inline]

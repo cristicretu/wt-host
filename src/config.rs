@@ -8,6 +8,8 @@ pub struct WtHostConfig {
     pub repo: String,
     #[serde(default = "default_proxy_port")]
     pub proxy_port: u16,
+    #[serde(default)]
+    pub https_port: Option<u16>,
     #[serde(default = "default_control_port")]
     pub control_port: u16,
     #[serde(default = "default_port_range_start")]
@@ -18,6 +20,12 @@ pub struct WtHostConfig {
     pub wake_timeout_ms: u64,
     #[serde(default)]
     pub default_worktree: Option<String>,
+    #[serde(default = "default_true")]
+    pub persist: bool,
+    #[serde(default)]
+    pub state_file: Option<String>,
+    #[serde(default)]
+    pub cert_dir: Option<String>,
     #[serde(default)]
     pub cookies: CookieConfig,
     #[serde(default)]
@@ -108,11 +116,15 @@ impl Default for WtHostConfig {
         Self {
             repo: default_repo(),
             proxy_port: default_proxy_port(),
+            https_port: None,
             control_port: default_control_port(),
             port_range_start: default_port_range_start(),
             spoof_localhost: true,
             wake_timeout_ms: default_wake_timeout_ms(),
             default_worktree: None,
+            persist: true,
+            state_file: None,
+            cert_dir: None,
             cookies: CookieConfig::default(),
             worktrees: HashMap::new(),
         }

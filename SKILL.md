@@ -28,11 +28,20 @@ curl -s http://localhost:3000/__wt/status
 ## Run a Worktree Dev Server (Hardcoded `localhost:3000`, Zero Port Collisions)
 
 ```bash
-# Single port (:3000)
-wt-host run --worktree feat-auth -- pnpm dev
+# Auto-detects current git branch & repo, and auto-starts daemon if needed
+wt-host run -- pnpm dev
 
 # Multi-port (e.g. Anara web on :3000 + TanStack devtools on :42069)
-wt-host run --worktree feat-auth --map 42069 -- pnpm dev
+wt-host run --map 42069 -- pnpm dev
+
+# Explicit worktree override or HTTPS/HTTP2 enabled on auto-start
+wt-host run --worktree feat-auth --tls --map 42069 -- pnpm dev
+
+# Quick daily commands
+wt-host ls
+wt-host open
+wt-host open --https
+wt-host tls trust
 ```
 
 Inside the process tree, `bind(3000)` and loopback `connect(3000)` are transparently virtualized to the worktree's private port. `fetch("http://localhost:3000/...")` always hits the current worktree, never another worktree.

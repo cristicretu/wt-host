@@ -2,23 +2,32 @@ use clap::{Parser, Subcommand};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use wt_host::config::WtHostConfig;
 use wt_host::control::{bind_control_listener, serve_control_api};
+use wt_host::git::detect_git_context;
 use wt_host::proxy::{bind_proxy_listener, ProxyServer};
 use wt_host::shim::ShimAssets;
 use wt_host::state::{default_runtime_dir, DaemonState, RegisterWorktreeRequest, StatusResponse};
+use wt_host::tls::{build_tls_acceptor, default_cert_dir, LocalCa};
 
 #[derive(Parser)]
 #[command(
     name = "wt-host",
     version,
-    about = "Zero-port-collision dev server router, localhost:3000 virtualization, and cookie-sharing graph for git worktrees"
+    about = "Zero-port-collision dev server router, localhost:3000 virtualization, HTTPS/HTTP2 proxy, and cookie-sharing graph for git worktrees"
 )]
 struct Cli {
     /// Control API base URL for client subcommands
-    #[arg(long, global = true, env = "WT_HOST_CONTROL_URL", default_value = "http://127.0.0.1:47300")]
+    #[arg(
+        long,
+        global = true,
+        env = "WT_HOST_CONTROL_URL",
+        default_value = "http://127.0.0.1:47300"
+    )]
     control: String,
 
     #[command(subcommand)]
@@ -35,9 +44,18 @@ enum Commands {
         /// Repo name used in <worktree>.<repo>.localhost
         #[arg(long)]
         repo: Option<String>,
-        /// Public proxy port (default 3000)
+        /// Public HTTP proxy port (default 3000)
         #[arg(short, long)]
         port: Option<u16>,
+        /// Enable local HTTPS + HTTP/2 on port 3443 (or set --https-port for custom port)
+        #[arg(long)]
+        tls: bool,
+        /// Public HTTPS + HTTP/2 proxy port (implies --tls)
+        #[arg(long)]
+        https_port: Option<u16>,
+        /// Directory for persistent local CA cert/key (default ~/.wt-host/certs)
+        #[arg(long)]
+        cert_dir: Option<PathBuf>,
         /// HTTP control API port on 127.0.0.1 (default 47300)
         #[arg(long)]
         control_port: Option<u16>,
@@ -47,17 +65,23 @@ enum Commands {
         /// Default worktree for bare localhost requests (when not an OAuth callback)
         #[arg(long)]
         default: Option<String>,
+        /// Path to persisted state JSON (default ~/.wt-host/state.json)
+        #[arg(long)]
+        state_file: Option<PathBuf>,
+        /// Disable loading/saving persisted state JSON
+        #[arg(long)]
+        no_persist: bool,
         /// Disable Host/Origin localhost spoofing by default
         #[arg(long)]
         no_spoof: bool,
     },
 
-    /// Run a dev server command inside a virtualized localhost:3000 worktree
+    /// Run a dev server command inside a virtualized localhost:3000 worktree (auto-detects git branch/repo & auto-starts daemon)
     Run {
-        /// Worktree name (e.g. feat-auth)
+        /// Worktree name (auto-detected from current git branch/worktree if omitted)
         #[arg(short, long)]
-        worktree: String,
-        /// Optional repo override
+        worktree: Option<String>,
+        /// Repo override (auto-detected from git common dir if omitted)
         #[arg(long)]
         repo: Option<String>,
         /// Primary virtual port the app thinks it binds (default 3000)
@@ -69,6 +93,12 @@ enum Commands {
         /// Disable Host/Origin localhost spoofing for this worktree
         #[arg(long)]
         no_spoof: bool,
+        /// Do not auto-start the daemon if it is not running
+        #[arg(long)]
+        no_auto_daemon: bool,
+        /// Enable HTTPS + HTTP/2 when auto-starting the daemon
+        #[arg(long)]
+        tls: bool,
         /// Command and arguments to execute (after `--`)
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
@@ -76,10 +106,10 @@ enum Commands {
 
     /// Register a lazy wake-on-request managed worktree with the daemon
     Register {
-        /// Worktree name
+        /// Worktree name (auto-detected from git if omitted)
         #[arg(short, long)]
-        worktree: String,
-        /// Optional repo override
+        worktree: Option<String>,
+        /// Optional repo override (auto-detected from git if omitted)
         #[arg(long)]
         repo: Option<String>,
         /// Working directory for the command
@@ -100,42 +130,67 @@ enum Commands {
         /// Disable localhost Host/Origin spoofing
         #[arg(long)]
         no_spoof: bool,
+        /// Do not auto-start the daemon if it is not running
+        #[arg(long)]
+        no_auto_daemon: bool,
         /// Command to run when waking the worktree (after `--`)
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
     },
 
     /// Unregister and stop a worktree
-    Remove {
-        worktree: String,
-    },
+    Remove { worktree: String },
 
     /// Wake a sleeping managed worktree immediately
-    Wake {
-        worktree: String,
-    },
+    Wake { worktree: String },
 
     /// Put a running managed worktree to sleep
-    Sleep {
-        worktree: String,
-    },
+    Sleep { worktree: String },
 
     /// Show recent stdout/stderr logs for a managed worktree
-    Logs {
-        worktree: String,
-    },
+    Logs { worktree: String },
 
     /// Show live daemon status, routes, port maps, and cookie graph
+    #[command(visible_alias = "ls")]
     Status {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
     },
 
+    /// Open a worktree's URL in the default browser (auto-detects current git worktree if omitted)
+    Open {
+        /// Worktree name (defaults to current git worktree)
+        worktree: Option<String>,
+        /// Open the HTTPS URL if TLS is enabled
+        #[arg(long)]
+        https: bool,
+    },
+
+    /// Manage the local HTTPS Root CA used for *.localhost + HTTP/2
+    Tls {
+        #[command(subcommand)]
+        action: TlsCommands,
+    },
+
     /// Inspect or modify the live cookie-sharing graph
     Cookie {
         #[command(subcommand)]
         action: CookieCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum TlsCommands {
+    /// Print local CA certificate path and ensure CA files exist
+    Status {
+        #[arg(long)]
+        cert_dir: Option<PathBuf>,
+    },
+    /// Trust the wt-host Local Dev CA in the user's login keychain (macOS, no sudo)
+    Trust {
+        #[arg(long)]
+        cert_dir: Option<PathBuf>,
     },
 }
 
@@ -166,9 +221,7 @@ enum CookieCommands {
         exclude: Vec<String>,
     },
     /// Remove a cookie group
-    Ungroup {
-        name: String,
-    },
+    Ungroup { name: String },
     /// Add a cookie-sharing link from <src> to <dst>
     Link {
         from: String,
@@ -198,9 +251,7 @@ enum CookieCommands {
         one_way: bool,
     },
     /// Clear all stored cookies in a worktree's jar
-    Clear {
-        worktree: String,
-    },
+    Clear { worktree: String },
 }
 
 #[tokio::main]
@@ -219,9 +270,14 @@ async fn run(cli: Cli) -> Result<(), String> {
             config,
             repo,
             port,
+            tls,
+            https_port,
+            cert_dir,
             control_port,
             port_range_start,
             default,
+            state_file,
+            no_persist,
             no_spoof,
         } => {
             let mut cfg = match config {
@@ -241,6 +297,14 @@ async fn run(cli: Cli) -> Result<(), String> {
             if let Some(p) = port {
                 cfg.proxy_port = p;
             }
+            if let Some(hp) = https_port {
+                cfg.https_port = Some(hp);
+            } else if tls && cfg.https_port.is_none() {
+                cfg.https_port = Some(3443);
+            }
+            if let Some(cd) = cert_dir {
+                cfg.cert_dir = Some(cd.display().to_string());
+            }
             if let Some(cp) = control_port {
                 cfg.control_port = cp;
             }
@@ -250,12 +314,28 @@ async fn run(cli: Cli) -> Result<(), String> {
             if default.is_some() {
                 cfg.default_worktree = default;
             }
+            if no_persist {
+                cfg.persist = false;
+            }
+            if let Some(sf) = state_file {
+                cfg.state_file = Some(sf.display().to_string());
+            }
             if no_spoof {
                 cfg.spoof_localhost = false;
             }
 
+            let cert_dir_path = cfg
+                .cert_dir
+                .as_ref()
+                .map(PathBuf::from)
+                .unwrap_or_else(default_cert_dir);
             let initial_worktrees = cfg.worktrees.clone();
             let state = DaemonState::from_config(cfg, None)?;
+
+            // Restore persisted cookie graph, jars, and managed worktrees before applying config overrides.
+            if let Err(e) = state.restore_persisted_state().await {
+                eprintln!("wt-host warning: failed to restore persisted state: {e}");
+            }
 
             for (name, wt) in initial_worktrees {
                 state
@@ -275,23 +355,55 @@ async fn run(cli: Cli) -> Result<(), String> {
                     .await?;
             }
 
-            let proxy_v4 = bind_proxy_listener(state.proxy_port)
-                .await
-                .map_err(|e| format!("failed to bind proxy on 127.0.0.1:{}: {e}", state.proxy_port))?;
-            let proxy_v6 = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], state.proxy_port)))
-                .await
-                .ok();
+            let proxy_v4 = bind_proxy_listener(state.proxy_port).await.map_err(|e| {
+                format!("failed to bind proxy on 127.0.0.1:{}: {e}", state.proxy_port)
+            })?;
+            let proxy_v6 = TcpListener::bind(SocketAddr::from((
+                [0, 0, 0, 0, 0, 0, 0, 1],
+                state.proxy_port,
+            )))
+            .await
+            .ok();
+
+            let tls_bundle = if let Some(hp) = state.https_port {
+                let ca = LocalCa::load_or_create(&cert_dir_path)?;
+                let acceptor = build_tls_acceptor(Arc::clone(&ca), &state.repo)?;
+                let tls_v4 = bind_proxy_listener(hp).await.map_err(|e| {
+                    format!("failed to bind HTTPS proxy on 127.0.0.1:{hp}: {e}")
+                })?;
+                let tls_v6 =
+                    TcpListener::bind(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], hp)))
+                        .await
+                        .ok();
+                Some((hp, ca, acceptor, tls_v4, tls_v6))
+            } else {
+                None
+            };
+
             let ctrl_listener = bind_control_listener(state.control_port)
                 .await
-                .map_err(|e| format!("failed to bind control API on 127.0.0.1:{}: {e}", state.control_port))?;
+                .map_err(|e| {
+                    format!(
+                        "failed to bind control API on 127.0.0.1:{}: {e}",
+                        state.control_port
+                    )
+                })?;
 
             eprintln!(
-                "wt-host daemon listening: proxy=http://*.{}.localhost:{} control={} shim={}",
+                "wt-host daemon listening: http=http://*.{}.localhost:{} control={} shim={}",
                 state.repo,
                 state.proxy_port,
                 state.control_url(),
                 state.shim.shim_lib_path.display()
             );
+            if let Some((hp, ref ca, _, _, _)) = tls_bundle {
+                eprintln!(
+                    "wt-host HTTPS/HTTP2 listening: https=https://*.{}.localhost:{} ca={}",
+                    state.repo,
+                    hp,
+                    ca.ca_cert_path.display()
+                );
+            }
 
             let reaper = state.spawn_idle_reaper();
             let proxy = ProxyServer::new(Arc::clone(&state));
@@ -305,6 +417,19 @@ async fn run(cli: Cli) -> Result<(), String> {
                 tokio::spawn(async move {
                     let _ = p6.serve(v6).await;
                 });
+            }
+            if let Some((_, _, acceptor, tls_v4, tls_v6)) = tls_bundle {
+                let pt4 = Arc::clone(&proxy);
+                let acc4 = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = pt4.serve_tls(tls_v4, acc4).await;
+                });
+                if let Some(tv6) = tls_v6 {
+                    let pt6 = Arc::clone(&proxy);
+                    tokio::spawn(async move {
+                        let _ = pt6.serve_tls(tv6, acceptor).await;
+                    });
+                }
             }
             let st_ctrl = Arc::clone(&state);
             tokio::spawn(async move {
@@ -324,12 +449,27 @@ async fn run(cli: Cli) -> Result<(), String> {
             virtual_port,
             extra_virtual_ports,
             no_spoof,
+            no_auto_daemon,
+            tls,
             cmd,
         } => {
+            let cwd = std::env::current_dir().ok();
+            let detected = cwd.as_deref().and_then(detect_git_context);
+            let resolved_wt = worktree
+                .or_else(|| detected.as_ref().map(|d| d.worktree.clone()))
+                .ok_or_else(|| {
+                    "could not auto-detect git worktree; pass `--worktree <name>`".to_string()
+                })?;
+            let resolved_repo = repo.or_else(|| detected.as_ref().map(|d| d.repo.clone()));
+
+            if !no_auto_daemon {
+                ensure_daemon_running(&ctrl, resolved_repo.as_deref(), tls).await?;
+            }
+
             let body = RegisterWorktreeRequest {
-                name: worktree.clone(),
-                repo,
-                cwd: std::env::current_dir().ok().map(|p| p.display().to_string()),
+                name: resolved_wt.clone(),
+                repo: resolved_repo,
+                cwd: cwd.map(|p| p.display().to_string()),
                 command: vec![], // foreground runner owns the child process
                 virtual_port,
                 extra_virtual_ports,
@@ -340,9 +480,11 @@ async fn run(cli: Cli) -> Result<(), String> {
                 start_now: false,
             };
 
-            let resp_val = http_request_json("POST", &format!("{ctrl}/api/worktrees"), Some(&body)).await?;
-            let registered_name = resp_val["name"].as_str().unwrap_or(&worktree).to_string();
+            let resp_val =
+                http_request_json("POST", &format!("{ctrl}/api/worktrees"), Some(&body)).await?;
+            let registered_name = resp_val["name"].as_str().unwrap_or(&resolved_wt).to_string();
             let public_url = resp_val["public_url"].as_str().unwrap_or("").to_string();
+            let https_url = resp_val["https_url"].as_str().map(|s| s.to_string());
             let real_port = resp_val["real_port"].as_u64().unwrap_or(0) as u16;
             let reg_repo = resp_val["repo"].as_str().unwrap_or("app").to_string();
             let port_map: Vec<(u16, u16)> = resp_val["port_map"]
@@ -378,10 +520,15 @@ async fn run(cli: Cli) -> Result<(), String> {
                 &HashMap::new(),
             );
 
+            let https_suffix = https_url
+                .as_deref()
+                .map(|u| format!(" | {u}"))
+                .unwrap_or_default();
             eprintln!(
-                "wt-host: {} -> {} (virtual :{} -> real :{}, peers: {})",
+                "wt-host: {} -> {}{} (virtual :{} -> real :{}, peers: {})",
                 registered_name,
                 public_url,
+                https_suffix,
                 virtual_port,
                 real_port,
                 if cookie_peers.is_empty() {
@@ -431,12 +578,29 @@ async fn run(cli: Cli) -> Result<(), String> {
             idle_timeout,
             start,
             no_spoof,
+            no_auto_daemon,
             cmd,
         } => {
+            let cwd_path = cwd
+                .as_ref()
+                .map(PathBuf::from)
+                .or_else(|| std::env::current_dir().ok());
+            let detected = cwd_path.as_deref().and_then(detect_git_context);
+            let resolved_wt = worktree
+                .or_else(|| detected.as_ref().map(|d| d.worktree.clone()))
+                .ok_or_else(|| {
+                    "could not auto-detect git worktree; pass `--worktree <name>`".to_string()
+                })?;
+            let resolved_repo = repo.or_else(|| detected.as_ref().map(|d| d.repo.clone()));
+
+            if !no_auto_daemon {
+                ensure_daemon_running(&ctrl, resolved_repo.as_deref(), false).await?;
+            }
+
             let body = RegisterWorktreeRequest {
-                name: worktree,
-                repo,
-                cwd: cwd.or_else(|| std::env::current_dir().ok().map(|p| p.display().to_string())),
+                name: resolved_wt,
+                repo: resolved_repo,
+                cwd: cwd_path.map(|p| p.display().to_string()),
                 command: cmd,
                 virtual_port,
                 extra_virtual_ports,
@@ -446,7 +610,8 @@ async fn run(cli: Cli) -> Result<(), String> {
                 env: HashMap::new(),
                 start_now: start,
             };
-            let val = http_request_json("POST", &format!("{ctrl}/api/worktrees"), Some(&body)).await?;
+            let val =
+                http_request_json("POST", &format!("{ctrl}/api/worktrees"), Some(&body)).await?;
             println!("{}", serde_json::to_string_pretty(&val).unwrap());
             Ok(())
         }
@@ -502,15 +667,24 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
 
         Commands::Status { json } => {
-            let val = http_request_json::<serde_json::Value>("GET", &format!("{ctrl}/api/status"), None).await?;
+            let val = http_request_json::<serde_json::Value>(
+                "GET",
+                &format!("{ctrl}/api/status"),
+                None,
+            )
+            .await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&val).unwrap());
             } else {
                 let st: StatusResponse =
                     serde_json::from_value(val).map_err(|e| format!("parse error: {e}"))?;
+                let https_info = st
+                    .https_port
+                    .map(|p| format!(", https: :{p}"))
+                    .unwrap_or_default();
                 println!(
-                    "wt-host (repo: {}, proxy: :{}, control: {})",
-                    st.repo, st.proxy_port, st.control_url
+                    "wt-host (repo: {}, http: :{}{} , control: {})",
+                    st.repo, st.proxy_port, https_info, st.control_url
                 );
                 if st.worktrees.is_empty() {
                     println!("  no worktrees registered");
@@ -522,7 +696,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                             wt.cookie_peers.join(",")
                         };
                         println!(
-                            "  {:<18} {:<10} {}  (:{} -> :{})  cookies=[{}]",
+                            "  {:<22} {:<10} {}  (:{} -> :{})  cookies=[{}]",
                             wt.name,
                             format!("{:?}", wt.status).to_lowercase(),
                             wt.public_url,
@@ -544,14 +718,105 @@ async fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
 
-        Commands::Cookie { action } => match action {
-            CookieCommands::Status { json } => {
-                let val = http_request_json::<serde_json::Value>("GET", &format!("{ctrl}/api/cookies"), None).await?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&val).unwrap());
-                } else {
-                    println!("{}", serde_json::to_string_pretty(&val).unwrap());
+        Commands::Open { worktree, https } => {
+            let target_wt = worktree
+                .or_else(|| {
+                    std::env::current_dir()
+                        .ok()
+                        .as_deref()
+                        .and_then(detect_git_context)
+                        .map(|d| d.worktree)
+                })
+                .ok_or_else(|| "specify a worktree name or run inside a git repo".to_string())?;
+
+            let val = http_request_json::<serde_json::Value>(
+                "GET",
+                &format!("{ctrl}/api/status"),
+                None,
+            )
+            .await?;
+            let st: StatusResponse =
+                serde_json::from_value(val).map_err(|e| format!("parse error: {e}"))?;
+            let norm = wt_host::state::normalize_worktree_name(&target_wt);
+            let wt = st
+                .worktrees
+                .iter()
+                .find(|w| w.name == norm)
+                .ok_or_else(|| format!("worktree '{norm}' is not registered"))?;
+
+            let url = if https {
+                wt.https_url.as_deref().unwrap_or(&wt.public_url)
+            } else {
+                &wt.public_url
+            };
+            println!("{url}");
+            let opener = if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
+            let _ = std::process::Command::new(opener).arg(url).spawn();
+            Ok(())
+        }
+
+        Commands::Tls { action } => match action {
+            TlsCommands::Status { cert_dir } => {
+                let dir = cert_dir.unwrap_or_else(default_cert_dir);
+                let ca = LocalCa::load_or_create(&dir)?;
+                println!("CA cert: {}", ca.ca_cert_path.display());
+                println!("CA key:  {}", ca.ca_key_path.display());
+                if cfg!(target_os = "macos") {
+                    println!(
+                        "Trust (no sudo): wt-host tls trust\n  (runs: security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db {})",
+                        ca.ca_cert_path.display()
+                    );
                 }
+                Ok(())
+            }
+            TlsCommands::Trust { cert_dir } => {
+                let dir = cert_dir.unwrap_or_else(default_cert_dir);
+                let ca = LocalCa::load_or_create(&dir)?;
+                if cfg!(target_os = "macos") {
+                    let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
+                    let keychain = format!("{home}/Library/Keychains/login.keychain-db");
+                    let status = std::process::Command::new("security")
+                        .args([
+                            "add-trusted-cert",
+                            "-r",
+                            "trustRoot",
+                            "-k",
+                            &keychain,
+                            &ca.ca_cert_path.to_string_lossy(),
+                        ])
+                        .status()
+                        .map_err(|e| format!("failed to run security tool: {e}"))?;
+                    if !status.success() {
+                        return Err(format!(
+                            "security add-trusted-cert exited with {}",
+                            status.code().unwrap_or(1)
+                        ));
+                    }
+                    println!("Trusted {} in login keychain.", ca.ca_cert_path.display());
+                    Ok(())
+                } else {
+                    println!(
+                        "Install {} into your system CA store (e.g. update-ca-certificates).",
+                        ca.ca_cert_path.display()
+                    );
+                    Ok(())
+                }
+            }
+        },
+
+        Commands::Cookie { action } => match action {
+            CookieCommands::Status { json: _ } => {
+                let val = http_request_json::<serde_json::Value>(
+                    "GET",
+                    &format!("{ctrl}/api/cookies"),
+                    None,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
                 Ok(())
             }
             CookieCommands::Isolate => {
@@ -664,6 +929,98 @@ async fn run(cli: Cli) -> Result<(), String> {
     }
 }
 
+/// If the daemon is not already responding at `ctrl`, spawn it detached in the background and
+/// wait up to 3s for `/api/health`.
+async fn ensure_daemon_running(
+    ctrl: &str,
+    repo: Option<&str>,
+    tls: bool,
+) -> Result<(), String> {
+    if http_request_json::<serde_json::Value>("GET", &format!("{ctrl}/api/health"), None)
+        .await
+        .is_ok()
+    {
+        return Ok(());
+    }
+
+    let control_port = parse_port_from_url(ctrl).unwrap_or(47300);
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate wt-host binary: {e}"))?;
+
+    let log_dir = default_runtime_dir()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(default_runtime_dir);
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join("daemon.log");
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok();
+
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("daemon")
+        .arg("--control-port")
+        .arg(control_port.to_string());
+    if let Some(r) = repo {
+        cmd.arg("--repo").arg(r);
+    }
+    if tls {
+        cmd.arg("--tls");
+    }
+    cmd.stdin(Stdio::null());
+    if let Some(f) = log_file {
+        let f2 = f.try_clone().ok();
+        cmd.stdout(Stdio::from(f));
+        if let Some(f2) = f2 {
+            cmd.stderr(Stdio::from(f2));
+        } else {
+            cmd.stderr(Stdio::null());
+        }
+    } else {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+
+    cmd.spawn()
+        .map_err(|e| format!("failed to auto-start wt-host daemon: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if http_request_json::<serde_json::Value>("GET", &format!("{ctrl}/api/health"), None)
+            .await
+            .is_ok()
+        {
+            eprintln!("wt-host: auto-started daemon (log: {})", log_path.display());
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "auto-started daemon did not become healthy at {ctrl}; inspect {}",
+                log_path.display()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn parse_port_from_url(url: &str) -> Option<u16> {
+    let rest = url.split("://").nth(1)?;
+    let host_port = rest.split('/').next()?;
+    let port_str = host_port.rsplit(':').next()?;
+    port_str.parse().ok()
+}
+
 async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
@@ -680,7 +1037,7 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-/// Lightweight HTTP/1.1 JSON client using hyper (no extra reqwest dependency in release binary).
+/// Lightweight HTTP/1.1 JSON client using hyper.
 async fn http_request_json<T: serde::Serialize>(
     method: &str,
     url: &str,
@@ -691,8 +1048,7 @@ async fn http_request_json<T: serde::Serialize>(
     use hyper_util::client::legacy::Client;
     use hyper_util::rt::TokioExecutor;
 
-    let client: Client<_, Full<Bytes>> =
-        Client::builder(TokioExecutor::new()).build_http();
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
 
     let payload = match body {
         Some(v) => Bytes::from(serde_json::to_vec(v).map_err(|e| e.to_string())?),
@@ -719,8 +1075,8 @@ async fn http_request_json<T: serde::Serialize>(
         .map_err(|e| e.to_string())?
         .to_bytes();
 
-    let json: serde_json::Value =
-        serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::json!({ "raw": String::from_utf8_lossy(&bytes) }));
+    let json: serde_json::Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| serde_json::json!({ "raw": String::from_utf8_lossy(&bytes) }));
 
     if !status.is_success() {
         let msg = json["error"]

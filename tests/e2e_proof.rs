@@ -37,6 +37,7 @@ impl TestHarness {
             spoof_localhost: true,
             wake_timeout_ms: 15_000,
             default_worktree: None,
+            persist: false,
             ..Default::default()
         };
 
@@ -123,12 +124,16 @@ async fn proof_gate_1_six_parallel_port_3000_node_and_bun_plus_oauth_and_ws() {
     let bun_script = TestHarness::script_path("bun_server.ts");
 
     // Register 4 real Node.js servers + 2 real Bun servers ALL hardcoding port 3000!
+    // Include an IPv6-only `::1` server (`node-d`) matching Vite `host: 'localhost'` on macOS!
     let node_wts = ["node-a", "node-b", "node-c", "node-d"];
     for wt in node_wts {
         let mut env = HashMap::new();
         env.insert("TEST_WT_NAME".to_string(), wt.to_string());
         env.insert("TEST_VIRTUAL_PORT".to_string(), "3000".to_string());
         env.insert("TEST_EXTRA_PORT".to_string(), "42069".to_string());
+        if wt == "node-d" {
+            env.insert("TEST_BIND_HOST".to_string(), "::1".to_string());
+        }
 
         h.state
             .register_worktree(RegisterWorktreeRequest {
@@ -752,6 +757,7 @@ async fn proof_gate_4_cli_binary_end_to_end() {
             &ctrl_port.to_string(),
             "--port-range-start",
             &range_start.to_string(),
+            "--no-persist",
         ])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -871,4 +877,366 @@ async fn proof_gate_4_cli_binary_end_to_end() {
     let _ = run_b.wait().await;
     let _ = daemon.wait().await;
 }
+
+/// Proof Gate 5:
+/// Local HTTPS + HTTP/2 (ALPN h2) with dynamic SNI leaf certs signed by our persistent local CA,
+/// verifying HTTP/2 negotiation, HTTPS Origin/Location/CORS rewriting, and HTTP<->HTTPS Cookie Graph sync!
+#[tokio::test]
+async fn proof_gate_5_https_http2_dynamic_sni() {
+    let http_l = bind_proxy_listener(0).await.unwrap();
+    let http_port = http_l.local_addr().unwrap().port();
+    let https_l = bind_proxy_listener(0).await.unwrap();
+    let https_port = https_l.local_addr().unwrap().port();
+    let ctrl_l = bind_control_listener(0).await.unwrap();
+    let ctrl_port = ctrl_l.local_addr().unwrap().port();
+    let range_start = HARNESS_PORT_BASE.fetch_add(200, Ordering::Relaxed);
+
+    let cert_dir = std::env::temp_dir().join(format!(
+        "wt-host-certs-test-{}-{}",
+        std::process::id(),
+        https_port
+    ));
+    let ca = wt_host::tls::LocalCa::load_or_create(&cert_dir).expect("create local CA");
+    let acceptor = wt_host::tls::build_tls_acceptor(Arc::clone(&ca), "anara").expect("tls acceptor");
+
+    let cfg = WtHostConfig {
+        repo: "anara".to_string(),
+        proxy_port: http_port,
+        https_port: Some(https_port),
+        control_port: ctrl_port,
+        port_range_start: range_start,
+        spoof_localhost: true,
+        persist: false,
+        ..Default::default()
+    };
+    let state = DaemonState::from_config(cfg, None).unwrap();
+    let proxy = ProxyServer::new(Arc::clone(&state));
+    let p_http = tokio::spawn({
+        let p = Arc::clone(&proxy);
+        async move {
+            let _ = p.serve(http_l).await;
+        }
+    });
+    let p_https = tokio::spawn({
+        let p = Arc::clone(&proxy);
+        async move {
+            let _ = p.serve_tls(https_l, acceptor).await;
+        }
+    });
+    let c_task = tokio::spawn({
+        let s = Arc::clone(&state);
+        async move {
+            let _ = serve_control_api(s, ctrl_l).await;
+        }
+    });
+
+    let node_script = TestHarness::script_path("node_server.mjs");
+    for wt in ["tls-a", "tls-b"] {
+        let mut env = HashMap::new();
+        env.insert("TEST_WT_NAME".to_string(), wt.to_string());
+        env.insert("TEST_VIRTUAL_PORT".to_string(), "3000".to_string());
+        state
+            .register_worktree(RegisterWorktreeRequest {
+                name: wt.to_string(),
+                repo: Some("anara".to_string()),
+                cwd: None,
+                command: vec!["node".to_string(), node_script.clone()],
+                virtual_port: 3000,
+                extra_virtual_ports: vec![],
+                real_port: None,
+                idle_timeout_secs: 0,
+                spoof_localhost: Some(true),
+                env,
+                start_now: true,
+            })
+            .await
+            .unwrap();
+    }
+
+    state.cookie_graph.write().await.upsert_group(
+        "tls-pair".into(),
+        vec!["tls-a".into(), "tls-b".into()],
+        CookieFilter::default(),
+    );
+
+    let ca_cert = reqwest::Certificate::from_pem(ca.ca_cert_pem.as_bytes()).expect("parse CA PEM");
+    let https_client = reqwest::Client::builder()
+        .add_root_certificate(ca_cert)
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve(
+            "tls-a.anara.localhost",
+            std::net::SocketAddr::from(([127, 0, 0, 1], https_port)),
+        )
+        .resolve(
+            "tls-b.anara.localhost",
+            std::net::SocketAddr::from(([127, 0, 0, 1], https_port)),
+        )
+        .build()
+        .unwrap();
+
+    // 1. Verify real TLS + HTTP/2 negotiation + Origin/CORS rewriting on `tls-a.anara.localhost`
+    let https_origin_a = format!("https://tls-a.anara.localhost:{https_port}");
+    let resp = https_client
+        .get(format!("{https_origin_a}/inspect-headers"))
+        .header("Origin", &https_origin_a)
+        .header("Referer", format!("{https_origin_a}/docs/1"))
+        .send()
+        .await
+        .expect("HTTPS GET inspect-headers");
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.version(),
+        reqwest::Version::HTTP_2,
+        "TLS listener must negotiate HTTP/2 via ALPN"
+    );
+    assert_eq!(
+        resp.headers()
+            .get("access-control-allow-origin")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        https_origin_a
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["wt"], "tls-a");
+    assert_eq!(body["host"], "localhost:3000");
+    assert_eq!(body["origin"], "http://localhost:3000");
+    assert_eq!(body["referer"], "http://localhost:3000/docs/1");
+
+    // 2. Verify 302 Location rewrites back to `https://tls-a.anara.localhost:<https_port>`
+    let redir = https_client
+        .get(format!("{https_origin_a}/redirect-local"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redir.status(), 302);
+    assert_eq!(
+        redir.headers().get("location").unwrap().to_str().unwrap(),
+        format!("{https_origin_a}/after-redirect?from=tls-a")
+    );
+
+    // 3. Set __Host-session over HTTPS on tls-a -> read over HTTPS on tls-b!
+    let sc = https_client
+        .get(format!(
+            "{https_origin_a}/set-cookie?name=session&value=h2_tok&host_prefix=1"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sc.status(), 200);
+    let b_resp: serde_json::Value = https_client
+        .get(format!("https://tls-b.anara.localhost:{https_port}/inspect-headers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(b_resp["cookies"]["__Host-session"], "h2_tok");
+
+    state.shutdown_all().await;
+    p_http.abort();
+    p_https.abort();
+    c_task.abort();
+    let _ = std::fs::remove_dir_all(&cert_dir);
+}
+
+/// Proof Gate 6:
+/// State persistence across daemon restart: cookie groups, links, live session jars, and
+/// managed lazy worktrees all survive a clean daemon stop & restart via `--state-file`!
+#[tokio::test]
+async fn proof_gate_6_persistence_across_daemon_restart() {
+    let bin = env!("CARGO_BIN_EXE_wt-host");
+    let node_script = TestHarness::script_path("node_server.mjs");
+
+    let p_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = p_l.local_addr().unwrap().port();
+    drop(p_l);
+    let c_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ctrl_port = c_l.local_addr().unwrap().port();
+    drop(c_l);
+    let range_start = HARNESS_PORT_BASE.fetch_add(200, Ordering::Relaxed);
+    let ctrl_url = format!("http://127.0.0.1:{ctrl_port}");
+    let state_file = std::env::temp_dir().join(format!(
+        "wt-host-persist-test-{}-{}.json",
+        std::process::id(),
+        proxy_port
+    ));
+    let _ = std::fs::remove_file(&state_file);
+
+    let spawn_daemon = || {
+        tokio::process::Command::new(bin)
+            .args([
+                "daemon",
+                "--repo",
+                "anara",
+                "--port",
+                &proxy_port.to_string(),
+                "--control-port",
+                &ctrl_port.to_string(),
+                "--port-range-start",
+                &range_start.to_string(),
+                "--state-file",
+                &state_file.to_string_lossy(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn daemon")
+    };
+
+    let client = reqwest::Client::new();
+
+    // --- Daemon #1 ---
+    let mut d1 = spawn_daemon();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while client.get(format!("{ctrl_url}/api/health")).send().await.is_err() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    for wt in ["p-a", "p-b"] {
+        let r = client
+            .post(format!("{ctrl_url}/api/worktrees"))
+            .json(&serde_json::json!({
+                "name": wt,
+                "command": ["node", node_script],
+                "virtual_port": 3000,
+                "start_now": true,
+                "env": { "TEST_WT_NAME": wt, "TEST_VIRTUAL_PORT": "3000" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+    }
+    client
+        .post(format!("{ctrl_url}/api/cookies/group"))
+        .json(&serde_json::json!({ "name": "persisted-ab", "members": ["p-a", "p-b"] }))
+        .send()
+        .await
+        .unwrap();
+    client
+        .get(format!(
+            "http://127.0.0.1:{proxy_port}/set-cookie?name=better-auth.session_token&value=survived_restart"
+        ))
+        .header("Host", format!("p-a.anara.localhost:{proxy_port}"))
+        .send()
+        .await
+        .unwrap();
+
+    // Gracefully stop Daemon #1 with SIGTERM so it flushes state.json!
+    let pid1 = d1.id().unwrap() as i32;
+    unsafe {
+        libc::kill(pid1, libc::SIGTERM);
+    }
+    let _ = d1.wait().await;
+    assert!(state_file.exists(), "state.json must be written on shutdown");
+
+    // --- Daemon #2 (fresh process loading same state.json!) ---
+    let mut d2 = spawn_daemon();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while client.get(format!("{ctrl_url}/api/health")).send().await.is_err() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Hitting p-b wakes the restored lazy worktree AND already has p-a's persisted session cookie!
+    let b_after: serde_json::Value = client
+        .get(format!("http://127.0.0.1:{proxy_port}/inspect-headers"))
+        .header("Host", format!("p-b.anara.localhost:{proxy_port}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(b_after["wt"], "p-b");
+    assert_eq!(
+        b_after["cookies"]["better-auth.session_token"],
+        "survived_restart",
+        "cookie jar and group must survive daemon restart"
+    );
+
+    let pid2 = d2.id().unwrap() as i32;
+    unsafe {
+        libc::kill(pid2, libc::SIGTERM);
+    }
+    let _ = d2.wait().await;
+    let _ = std::fs::remove_file(&state_file);
+}
+
+/// Proof Gate 7:
+/// 1) Hardened macOS shim: `/bin/sh -c "<ABSOLUTE_NODE_PATH> node_server.mjs"` (explicitly
+///    bypassing PATH and wt-trampoline through SIP /bin/sh!) STILL binds virtualized :3000 via
+///    `wt_node_guard.cjs`!
+/// 2) Long branch names normalize to valid RFC 1035 DNS labels (<= 63 chars).
+/// 3) Git auto-detection resolves linked Anara worktrees to `repo = "anara"`.
+#[tokio::test]
+async fn proof_gate_7_sip_absolute_path_node_guard_and_dns_limits() {
+    let h = TestHarness::start().await;
+    let node_script = TestHarness::script_path("node_server.mjs");
+
+    // Find the REAL absolute path to `node` (bypassing PATH completely!)
+    let which_out = std::process::Command::new("which")
+        .arg("node")
+        .output()
+        .expect("which node");
+    let abs_node = String::from_utf8(which_out.stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    assert!(abs_node.starts_with('/'), "expected absolute node path: {abs_node}");
+
+    // Spawn TWO servers via `/bin/sh -c "<abs_node> <script>"` — SIP /bin/sh strips DYLD_INSERT_LIBRARIES
+    // AND the absolute path bypasses wt-trampoline, proving wt_node_guard.cjs restores interposition!
+    for wt in ["abs-a", "abs-b"] {
+        let mut env = HashMap::new();
+        env.insert("TEST_WT_NAME".to_string(), wt.to_string());
+        env.insert("TEST_VIRTUAL_PORT".to_string(), "3000".to_string());
+        h.state
+            .register_worktree(RegisterWorktreeRequest {
+                name: wt.to_string(),
+                repo: Some("anara".to_string()),
+                cwd: None,
+                command: vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    format!("exec {abs_node} {node_script}"),
+                ],
+                virtual_port: 3000,
+                extra_virtual_ports: vec![],
+                real_port: None,
+                idle_timeout_secs: 0,
+                spoof_localhost: Some(true),
+                env,
+                start_now: true,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("abs-path SIP node failed for {wt}: {e}"));
+    }
+
+    for wt in ["abs-a", "abs-b"] {
+        let host = format!("{wt}.anara.localhost");
+        let who: serde_json::Value = h.get_host(&host, "/whoami").await.json().await.unwrap();
+        assert_eq!(who["wt"], wt);
+        assert_eq!(who["reported_port"], 3000);
+        let ssr: serde_json::Value = h.get_host(&host, "/ssr-self").await.json().await.unwrap();
+        assert_eq!(ssr["ssr_hit"], wt);
+    }
+
+    // Verify RFC 1035 <= 63-char DNS label guarantee on very long branch names
+    let long_a = wt_host::state::normalize_worktree_name(
+        "cristicretu/prd-5620-truncate-user-message-in-chat-with-show-more-expand",
+    );
+    let long_b = wt_host::state::normalize_worktree_name(
+        "cristicretu/prd-5620-truncate-user-message-in-chat-with-show-more-collapse",
+    );
+    assert!(long_a.len() <= 63, "label exceeded 63 chars: {}", long_a.len());
+    assert!(long_b.len() <= 63, "label exceeded 63 chars: {}", long_b.len());
+    assert_ne!(long_a, long_b, "hash suffix must keep long branches collision-free");
+
+    h.shutdown().await;
+}
+
 

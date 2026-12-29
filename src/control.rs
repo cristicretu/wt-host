@@ -116,7 +116,10 @@ async fn handle_control(state: Arc<DaemonState>, req: Request<Incoming>) -> Resp
             if let Some(t) = body.transitive {
                 g.set_default_transitive(t);
             }
-            json_ok(&g.snapshot())
+            let snap = g.snapshot();
+            drop(g);
+            state.mark_persist_dirty();
+            json_ok(&snap)
         }
         (Method::POST, "/api/cookies/group") => {
             let body = match read_json::<CookieGroupReq>(req).await {
@@ -132,7 +135,10 @@ async fn handle_control(state: Arc<DaemonState>, req: Request<Incoming>) -> Resp
                     exclude: body.exclude,
                 },
             );
-            json_ok(&g.snapshot())
+            let snap = g.snapshot();
+            drop(g);
+            state.mark_persist_dirty();
+            json_ok(&snap)
         }
         (Method::POST, "/api/cookies/link") => {
             let body = match read_json::<CookieLinkReq>(req).await {
@@ -150,7 +156,10 @@ async fn handle_control(state: Arc<DaemonState>, req: Request<Incoming>) -> Resp
                     exclude: body.exclude,
                 },
             );
-            json_ok(&g.snapshot())
+            let snap = g.snapshot();
+            drop(g);
+            state.mark_persist_dirty();
+            json_ok(&snap)
         }
         (Method::POST, "/api/cookies/unlink") | (Method::DELETE, "/api/cookies/link") => {
             let body = match read_json::<CookieUnlinkReq>(req).await {
@@ -159,7 +168,10 @@ async fn handle_control(state: Arc<DaemonState>, req: Request<Incoming>) -> Resp
             };
             let mut g = state.cookie_graph.write().await;
             let removed = g.remove_link(&body.from, &body.to, body.bidirectional);
-            json_ok(&serde_json::json!({ "removed": removed, "cookies": g.snapshot() }))
+            let snap = g.snapshot();
+            drop(g);
+            state.mark_persist_dirty();
+            json_ok(&serde_json::json!({ "removed": removed, "cookies": snap }))
         }
         (Method::DELETE, p) if p.starts_with("/api/worktrees/") => {
             let name = &p["/api/worktrees/".len()..];
@@ -196,7 +208,10 @@ async fn handle_control(state: Arc<DaemonState>, req: Request<Incoming>) -> Resp
             let name = &p["/api/cookies/group/".len()..];
             let mut g = state.cookie_graph.write().await;
             let removed = g.remove_group(name);
-            json_ok(&serde_json::json!({ "removed": removed, "cookies": g.snapshot() }))
+            let snap = g.snapshot();
+            drop(g);
+            state.mark_persist_dirty();
+            json_ok(&serde_json::json!({ "removed": removed, "cookies": snap }))
         }
         (Method::DELETE, p) if p.starts_with("/api/cookies/jar/") => {
             let name = &p["/api/cookies/jar/".len()..];

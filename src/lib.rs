@@ -1,7 +1,10 @@
 pub mod config;
 pub mod control;
 pub mod cookie_graph;
+pub mod git;
 pub mod oauth;
+pub mod persist;
 pub mod proxy;
 pub mod shim;
 pub mod state;
+pub mod tls;

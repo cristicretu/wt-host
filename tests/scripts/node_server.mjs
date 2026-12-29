@@ -216,8 +216,9 @@ server.on("upgrade", (req, socket) => {
   });
 });
 
-server.listen(VIRT_PORT, "127.0.0.1", () => {
-  console.log(`READY wt=${WT} port=${server.address().port}`);
+const BIND_HOST = process.env.TEST_BIND_HOST || "127.0.0.1";
+server.listen(VIRT_PORT, BIND_HOST, () => {
+  console.log(`READY wt=${WT} host=${BIND_HOST} port=${server.address().port}`);
 });
 
 let extraServer = null;

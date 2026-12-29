@@ -32,25 +32,44 @@ cargo build --release
 
 ## Quick Start
 
-Start the proxy and control daemon:
+Zero-config daily usage inside any git worktree (auto-detects repo & branch from `.git`, truncating >63-char branch names to valid RFC 1035 DNS labels, and auto-starts the background daemon if not running):
 
 ```bash
-wt-host daemon --repo anara --port 3000
+# Terminal 1 (inside worktree A)
+wt-host run --map 42069 -- pnpm dev
+# -> http://<branch-a>.anara.localhost:3000
+
+# Terminal 2 (inside worktree B)
+wt-host run --map 42069 -- pnpm dev
+# -> http://<branch-b>.anara.localhost:3000
+
+# Inspect active routes or open current worktree in browser
+wt-host ls
+wt-host open
 ```
 
-Launch multiple worktrees in separate terminals — every one binds `PORT=3000` simultaneously:
+### Local HTTPS + HTTP/2 (Optional)
+
+Enable local TLS with ALPN HTTP/2 and dynamic SNI leaf certs signed by a persistent local Root CA (`~/.wt-host/certs/`):
 
 ```bash
-# Terminal 1 (worktree feat-auth)
-wt-host run --worktree feat-auth --map 42069 -- pnpm dev
-# -> http://feat-auth.anara.localhost:3000
+# Trust the local Root CA in your macOS login keychain (no sudo required)
+wt-host tls trust
 
-# Terminal 2 (worktree feat-ui)
-wt-host run --worktree feat-ui --map 42069 -- pnpm dev
-# -> http://feat-ui.anara.localhost:3000
+# Start daemon with both HTTP (:3000) and HTTPS/HTTP2 (:3443)
+wt-host daemon --repo anara --port 3000 --tls
+# Or with custom HTTPS port:
+wt-host daemon --repo anara --port 3000 --https-port 8443
+
+# Open the HTTPS URL for the current worktree
+wt-host open --https
 ```
 
-Or register lazy wake-on-request worktrees (or declare them in `wt-host.toml`, see [wt-host.example.toml](wt-host.example.toml)):
+### Persistent State & Lazy Worktrees
+
+Cookie graph rules, live session jars, and managed worktree registrations automatically persist to `~/.wt-host/state.json` (mode `0600`) across daemon restarts (pass `--no-persist` to disable).
+
+Register lazy wake-on-request worktrees (or declare them in `wt-host.toml`, see [wt-host.example.toml](wt-host.example.toml)):
 
 ```bash
 wt-host register --worktree feat-old \

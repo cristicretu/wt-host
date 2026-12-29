@@ -8,6 +8,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const SHIM_BYTES: &[u8] = include_bytes!(env!("WT_SHIM_EMBED_PATH"));
 const TRAMPOLINE_BYTES: &[u8] = include_bytes!(env!("WT_TRAMPOLINE_EMBED_PATH"));
+const NODE_GUARD_BYTES: &[u8] = include_bytes!("../shim/wt_node_guard.cjs");
 
 /// Common non-SIP runtimes/launchers whose PATH entries should be wrapped via wt-trampoline
 /// so DYLD_INSERT_LIBRARIES survives `/bin/sh` and `/usr/bin/env` invocations on macOS.
@@ -20,6 +21,7 @@ pub struct ShimAssets {
     pub shim_lib_path: PathBuf,
     pub trampoline_bin_path: PathBuf,
     pub trampoline_dir: PathBuf,
+    pub node_guard_path: PathBuf,
 }
 
 impl ShimAssets {
@@ -38,9 +40,11 @@ impl ShimAssets {
         let shim_lib_path = base_dir.join(shim_name);
         let trampoline_bin_path = base_dir.join("wt-trampoline");
         let trampoline_dir = base_dir.join("trampolines");
+        let node_guard_path = base_dir.join("wt_node_guard.cjs");
 
         write_if_changed(&shim_lib_path, SHIM_BYTES)?;
         write_if_changed(&trampoline_bin_path, TRAMPOLINE_BYTES)?;
+        write_if_changed(&node_guard_path, NODE_GUARD_BYTES)?;
 
         fs::create_dir_all(&trampoline_dir)
             .map_err(|e| format!("failed to create {}: {e}", trampoline_dir.display()))?;
@@ -80,6 +84,7 @@ impl ShimAssets {
             shim_lib_path,
             trampoline_bin_path,
             trampoline_dir,
+            node_guard_path,
         })
     }
 
@@ -137,6 +142,22 @@ impl ShimAssets {
                 _ => shim_str,
             };
             env.insert("DYLD_INSERT_LIBRARIES".to_string(), val);
+
+            // Fallback guard via NODE_OPTIONS for scripts that invoke `/abs/path/to/node`
+            // directly after passing through a SIP-protected shell (/bin/sh).
+            let guard_str = self.node_guard_path.to_string_lossy();
+            let req_flag = format!("--require {guard_str}");
+            let next_node_opts = match env.get("NODE_OPTIONS") {
+                Some(existing) if !existing.is_empty() => {
+                    if existing.contains(&*guard_str) {
+                        existing.clone()
+                    } else {
+                        format!("{existing} {req_flag}")
+                    }
+                }
+                _ => req_flag,
+            };
+            env.insert("NODE_OPTIONS".to_string(), next_node_opts);
         } else {
             let val = match env.get("LD_PRELOAD") {
                 Some(existing) if !existing.is_empty() && !existing.contains(&shim_str) => {

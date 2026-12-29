@@ -640,6 +640,56 @@ impl CookieGraph {
             jars,
         }
     }
+
+    pub fn export_persisted(&self) -> crate::persist::PersistedCookies {
+        let now = now_unix_secs();
+        let mut jars = BTreeMap::new();
+        for (wt, jar) in &self.jars {
+            let live: Vec<StoredCookie> = jar
+                .values()
+                .filter(|c| !c.deleted && !c.is_expired(now))
+                .cloned()
+                .collect();
+            if !live.is_empty() {
+                jars.insert(wt.clone(), live);
+            }
+        }
+        crate::persist::PersistedCookies {
+            default_transitive: self.default_transitive,
+            groups: self.groups.clone(),
+            links: self.links.clone(),
+            jars,
+        }
+    }
+
+    pub fn import_persisted(&mut self, persisted: crate::persist::PersistedCookies) -> Vec<String> {
+        let now = now_unix_secs();
+        self.default_transitive = persisted.default_transitive;
+        for (name, g) in persisted.groups {
+            self.groups.insert(name, g);
+        }
+        for edge in persisted.links {
+            self.upsert_directed_edge(edge.from, edge.to, edge.transitive, edge.filter);
+        }
+        let mut affected = Vec::new();
+        for (wt, cookies) in persisted.jars {
+            let jar = self.jars.entry(wt.clone()).or_default();
+            for mut c in cookies {
+                if c.deleted || c.is_expired(now) {
+                    continue;
+                }
+                if c.version > self.clock {
+                    self.clock = c.version;
+                }
+                c.dirty_for_browser = true;
+                jar.insert((c.name.clone(), c.path.clone()), c);
+            }
+            if !jar.is_empty() {
+                affected.push(wt);
+            }
+        }
+        affected
+    }
 }
 
 #[derive(Debug, Clone)]

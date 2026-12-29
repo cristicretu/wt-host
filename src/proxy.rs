@@ -11,16 +11,117 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
 use std::collections::HashSet;
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
+
+/// Zero-DNS loopback connector that transparently handles IPv4 (`127.0.0.1`),
+/// IPv6-only (`[::1]`, e.g. Vite `host: 'localhost'` on macOS), and dual-stack backends.
+#[derive(Clone, Default)]
+struct LoopbackConnector;
+
+struct LoopbackStream(TokioIo<TcpStream>);
+
+impl AsyncRead for LoopbackStream {
+    #[inline]
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(self.0.inner_mut()).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for LoopbackStream {
+    #[inline]
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(self.0.inner_mut()).poll_write(cx, buf)
+    }
+
+    #[inline]
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(self.0.inner_mut()).poll_flush(cx)
+    }
+
+    #[inline]
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(self.0.inner_mut()).poll_shutdown(cx)
+    }
+}
+
+impl hyper::rt::Read for LoopbackStream {
+    #[inline]
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl hyper::rt::Write for LoopbackStream {
+    #[inline]
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    #[inline]
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    #[inline]
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+impl Connection for LoopbackStream {
+    fn connected(&self) -> Connected {
+        Connected::new()
+    }
+}
+
+impl tower_service::Service<Uri> for LoopbackConnector {
+    type Response = LoopbackStream;
+    type Error = std::io::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, dst: Uri) -> Self::Future {
+        let port = dst.port_u16().unwrap_or(80);
+        Box::pin(async move {
+            let stream = connect_loopback(port).await?;
+            Ok(LoopbackStream(TokioIo::new(stream)))
+        })
+    }
+}
 
 type ProxyBody = BoxBody<Bytes, hyper::Error>;
 
@@ -32,18 +133,15 @@ static HV_HTTP: HeaderValue = HeaderValue::from_static("http");
 
 pub struct ProxyServer {
     state: Arc<DaemonState>,
-    client: Client<HttpConnector, Incoming>,
+    client: Client<LoopbackConnector, Incoming>,
 }
 
 impl ProxyServer {
     pub fn new(state: Arc<DaemonState>) -> Arc<Self> {
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        connector.enforce_http(false);
         let client = Client::builder(TokioExecutor::new())
             .pool_idle_timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(128)
-            .build(connector);
+            .build(LoopbackConnector);
         Arc::new(Self { state, client })
     }
 
@@ -57,7 +155,7 @@ impl ProxyServer {
                 let io = TokioIo::new(stream);
                 let svc = service_fn(move |req: Request<Incoming>| {
                     let proxy = Arc::clone(&proxy);
-                    async move { Ok::<_, Infallible>(proxy.handle_request(req).await) }
+                    async move { Ok::<_, Infallible>(proxy.handle_request(req, false).await) }
                 });
                 let _ = http1::Builder::new()
                     .keep_alive(true)
@@ -69,7 +167,39 @@ impl ProxyServer {
         }
     }
 
-    async fn handle_request(self: Arc<Self>, req: Request<Incoming>) -> Response<ProxyBody> {
+    /// Serve HTTPS with ALPN HTTP/2 + HTTP/1.1 + WebSocket (`wss://`) upgrades.
+    pub async fn serve_tls(
+        self: Arc<Self>,
+        listener: TcpListener,
+        acceptor: TlsAcceptor,
+    ) -> std::io::Result<()> {
+        loop {
+            let (stream, _remote) = listener.accept().await?;
+            let _ = stream.set_nodelay(true);
+            let proxy = Arc::clone(&self);
+            let acceptor = acceptor.clone();
+
+            tokio::spawn(async move {
+                let Ok(tls_stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let io = TokioIo::new(tls_stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let proxy = Arc::clone(&proxy);
+                    async move { Ok::<_, Infallible>(proxy.handle_request(req, true).await) }
+                });
+                let _ = auto::Builder::new(TokioExecutor::new())
+                    .serve_connection_with_upgrades(io, svc)
+                    .await;
+            });
+        }
+    }
+
+    async fn handle_request(
+        self: Arc<Self>,
+        req: Request<Incoming>,
+        is_https: bool,
+    ) -> Response<ProxyBody> {
         self.state
             .metrics
             .requests_total
@@ -88,7 +218,12 @@ impl ProxyServer {
             }
         }
 
-        let host_header_opt = req.headers().get(HOST).and_then(|h| h.to_str().ok());
+        // HTTP/1.1 sends `Host` header; HTTP/2 sends `:authority` in `req.uri().authority()`.
+        let host_header_opt = req
+            .headers()
+            .get(HOST)
+            .and_then(|h| h.to_str().ok())
+            .or_else(|| req.uri().authority().map(|a| a.as_str()));
         let host_no_port = host_header_opt.map(strip_port).unwrap_or("");
 
         // 1. O(1) zero-alloc route resolution (subdomain fast path vs bare localhost OAuth callback).
@@ -151,11 +286,12 @@ impl ProxyServer {
                 .metrics
                 .websocket_upgrades
                 .fetch_add(1, Ordering::Relaxed);
-            return self.handle_websocket_upgrade(req, entry).await;
+            return self.handle_websocket_upgrade(req, entry, is_https).await;
         }
 
-        // 4. Regular HTTP/1.1 reverse proxy with precomputed Header Spoofing + Lock-Free Cookie Jar.
-        self.handle_http_proxy(req, entry, is_oauth_callback).await
+        // 4. Regular HTTP/1.1 or HTTP/2 reverse proxy with precomputed Header Spoofing + Lock-Free Cookie Jar.
+        self.handle_http_proxy(req, entry, is_oauth_callback, is_https)
+            .await
     }
 
     async fn handle_http_proxy(
@@ -163,6 +299,7 @@ impl ProxyServer {
         mut req: Request<Incoming>,
         entry: Arc<WorktreeEntry>,
         is_oauth_callback: bool,
+        is_https: bool,
     ) -> Response<ProxyBody> {
         let pq = req
             .uri()
@@ -172,6 +309,8 @@ impl ProxyServer {
         let req_path = pq.path();
 
         // Build upstream URI directly from precomputed Authority — zero string formatting!
+        // Always speak HTTP/1.1 to the local backend even when the client connected via HTTP/2.
+        *req.version_mut() = http::Version::HTTP_11;
         let upstream_uri = match Uri::builder()
             .scheme(Scheme::HTTP)
             .authority(entry.upstream_authority.clone())
@@ -186,7 +325,7 @@ impl ProxyServer {
         *req.uri_mut() = upstream_uri;
 
         // Synchronous, lock-free request header rewriting + per-worktree jar merge!
-        self.rewrite_request_headers_fast(req.headers_mut(), &entry, req_path);
+        self.rewrite_request_headers_fast(req.headers_mut(), &entry, req_path, is_https);
 
         let upstream_resp = match self.client.request(req).await {
             Ok(r) => r,
@@ -207,7 +346,15 @@ impl ProxyServer {
         entry.touch();
         let (mut parts, body) = upstream_resp.into_parts();
 
-        self.rewrite_response_headers(&mut parts, &entry, is_oauth_callback)
+        // Strip HTTP/1.1 hop-by-hop headers when replying over HTTP/2 (RFC 9113 forbids `connection`, `keep-alive`, `transfer-encoding`, `upgrade`).
+        if is_https {
+            parts.headers.remove(CONNECTION);
+            parts.headers.remove("keep-alive");
+            parts.headers.remove("transfer-encoding");
+            parts.headers.remove(UPGRADE);
+        }
+
+        self.rewrite_response_headers(&mut parts, &entry, is_oauth_callback, is_https)
             .await;
 
         Response::from_parts(parts, body.boxed())
@@ -217,6 +364,7 @@ impl ProxyServer {
         &self,
         mut req: Request<Incoming>,
         entry: Arc<WorktreeEntry>,
+        is_https: bool,
     ) -> Response<ProxyBody> {
         let pq = req
             .uri()
@@ -268,7 +416,7 @@ impl ProxyServer {
             }
         };
 
-        self.rewrite_request_headers_fast(up_req.headers_mut(), &entry, pq.path());
+        self.rewrite_request_headers_fast(up_req.headers_mut(), &entry, pq.path(), is_https);
 
         let mut up_resp = match sender.send_request(up_req).await {
             Ok(r) => r,
@@ -279,7 +427,7 @@ impl ProxyServer {
 
         if up_resp.status() != StatusCode::SWITCHING_PROTOCOLS {
             let (mut parts, body) = up_resp.into_parts();
-            self.rewrite_response_headers(&mut parts, &entry, false)
+            self.rewrite_response_headers(&mut parts, &entry, false, is_https)
                 .await;
             return Response::from_parts(parts, body.boxed());
         }
@@ -320,20 +468,51 @@ impl ProxyServer {
         headers: &mut http::HeaderMap,
         entry: &WorktreeEntry,
         req_path: &str,
+        is_https: bool,
     ) {
+        let active_public_str = if is_https {
+            entry
+                .https_origin_str
+                .as_deref()
+                .unwrap_or(&entry.public_origin_str)
+        } else {
+            &entry.public_origin_str
+        };
+        let active_public_hv = if is_https {
+            entry
+                .https_origin_hv
+                .as_ref()
+                .unwrap_or(&entry.public_origin_hv)
+        } else {
+            &entry.public_origin_hv
+        };
+
         if entry.spoof_localhost {
             headers.insert(HOST, entry.virtual_host_hv.clone());
             headers.insert(HDR_X_FORWARDED_HOST.clone(), entry.virtual_host_hv.clone());
             headers.insert(HDR_X_FORWARDED_PROTO.clone(), HV_HTTP.clone());
 
             if let Some(orig) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
-                if matches_public_origin(orig, &entry.public_origin_str, &entry.host_str) {
+                if matches_public_origin(
+                    orig,
+                    &entry.public_origin_str,
+                    entry.https_origin_str.as_deref(),
+                    &entry.host_str,
+                ) {
                     headers.insert(ORIGIN, entry.virtual_origin_hv.clone());
                 }
             }
 
             if let Some(referer) = headers.get(REFERER).and_then(|v| v.to_str().ok()) {
-                if let Some(rest) = strip_origin_prefix(referer, &entry.public_origin_str) {
+                let matched_rest = strip_origin_prefix(referer, active_public_str)
+                    .or_else(|| strip_origin_prefix(referer, &entry.public_origin_str))
+                    .or_else(|| {
+                        entry
+                            .https_origin_str
+                            .as_deref()
+                            .and_then(|hs| strip_origin_prefix(referer, hs))
+                    });
+                if let Some(rest) = matched_rest {
                     let mut rewritten =
                         String::with_capacity(entry.virtual_origin_str.len() + rest.len());
                     rewritten.push_str(&entry.virtual_origin_str);
@@ -346,7 +525,7 @@ impl ProxyServer {
         }
 
         headers.insert(HDR_X_WT_WORKTREE.clone(), entry.worktree_name_hv.clone());
-        headers.insert(HDR_X_WT_PUBLIC_ORIGIN.clone(), entry.public_origin_hv.clone());
+        headers.insert(HDR_X_WT_PUBLIC_ORIGIN.clone(), active_public_hv.clone());
 
         // Per-worktree immutable jar view — ZERO global CookieGraph lock contention,
         // single BytesMut -> HeaderValue allocation!
@@ -368,7 +547,25 @@ impl ProxyServer {
         parts: &mut http::response::Parts,
         entry: &WorktreeEntry,
         is_oauth_callback: bool,
+        is_https: bool,
     ) {
+        let active_public_str = if is_https {
+            entry
+                .https_origin_str
+                .as_deref()
+                .unwrap_or(&entry.public_origin_str)
+        } else {
+            &entry.public_origin_str
+        };
+        let active_public_hv = if is_https {
+            entry
+                .https_origin_hv
+                .as_ref()
+                .unwrap_or(&entry.public_origin_hv)
+        } else {
+            &entry.public_origin_hv
+        };
+
         // 1. Inspect / rewrite Location header ONLY on 3xx responses.
         if parts.status.is_redirection() {
             if let Some(loc_raw) = parts
@@ -379,7 +576,7 @@ impl ProxyServer {
             {
                 let is_oauth_init = self.state.oauth_router.lock().await.maybe_record_redirect(
                     &entry.name,
-                    &entry.public_origin_str,
+                    active_public_str,
                     &loc_raw,
                     self.state.proxy_port,
                 );
@@ -390,7 +587,7 @@ impl ProxyServer {
                         &entry.virtual_origin_str,
                         entry.virtual_port,
                         entry.real_port,
-                        &entry.public_origin_str,
+                        active_public_str,
                         is_oauth_callback,
                     );
                     if let Some(new_loc) = rewritten {
@@ -411,7 +608,7 @@ impl ProxyServer {
             if acao.eq_ignore_ascii_case(&entry.virtual_origin_str) {
                 parts
                     .headers
-                    .insert(ACCESS_CONTROL_ALLOW_ORIGIN, entry.public_origin_hv.clone());
+                    .insert(ACCESS_CONTROL_ALLOW_ORIGIN, active_public_hv.clone());
             }
         }
 
@@ -465,6 +662,10 @@ impl ProxyServer {
         self.state
             .refresh_jar_views_with_graph(&graph, &affected_vec);
         drop(graph);
+
+        if has_set_cookie {
+            self.state.mark_persist_dirty();
+        }
 
         if !raw_set_cookies.is_empty() || !sanitized_out.is_empty() {
             parts.headers.remove(SET_COOKIE);
@@ -536,11 +737,24 @@ fn is_bare_localhost_ci(host_no_port: &str) -> bool {
 }
 
 #[inline]
-fn matches_public_origin(origin: &str, public_origin: &str, host: &str) -> bool {
+fn matches_public_origin(
+    origin: &str,
+    public_origin: &str,
+    https_origin: Option<&str>,
+    host: &str,
+) -> bool {
     if origin.eq_ignore_ascii_case(public_origin) {
         return true;
     }
-    if let Some(rest) = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")) {
+    if let Some(ho) = https_origin {
+        if origin.eq_ignore_ascii_case(ho) {
+            return true;
+        }
+    }
+    if let Some(rest) = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+    {
         return rest.eq_ignore_ascii_case(host);
     }
     false
