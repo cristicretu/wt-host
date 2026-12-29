@@ -17,10 +17,19 @@ When launched via `wt-host run` or `wt-host register`, check these env vars firs
 - `WT_HOST_CONTROL_URL`: Local HTTP control API (default `http://127.0.0.1:47300`)
 - `WT_HOST_VIRTUAL_PORT` / `WT_HOST_REAL_PORT`: Virtual port (`3000`) vs actual bound loopback port (`41001`)
 
+## MCP Server (Preferred for Agents)
+
+If the `wt-host` MCP server (`wt-host mcp`) is connected, call its native tools directly instead of shelling out:
+
+- `wt_status` / `wt_worktree_info`: inspect live URLs, port maps, cookie peers, and discovered `wt-host.toml`
+- `wt_register` / `wt_remove` / `wt_wake` / `wt_sleep` / `wt_logs`: manage lazy dev servers and inspect stdout/stderr
+- `wt_cookie_group` / `wt_cookie_link` / `wt_cookie_isolate`: mutate the live cookie-sharing graph
+
 ## Inspect Live Topology
 
 ```bash
 wt-host status --json
+wt-host doctor --json
 # or directly over HTTP from inside any script/browser tool:
 curl -s http://localhost:3000/__wt/status
 ```

@@ -1,0 +1,51 @@
+{
+  "name": "wt-host",
+  "version": "0.1.0",
+  "description": "Zero-port-collision localhost:3000 dev server router, HTTPS/HTTP2 proxy, MCP server, and cookie-sharing graph for git worktrees",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "wt-host": "./bin/wt-host.js"
+  },
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    }
+  },
+  "files": [
+    "bin/",
+    "index.mjs",
+    "index.d.ts",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ],
+  "optionalDependencies": {
+    "@wt-host/darwin-arm64": "0.1.0",
+    "@wt-host/darwin-x64": "0.1.0",
+    "@wt-host/linux-x64-gnu": "0.1.0",
+    "@wt-host/linux-arm64-gnu": "0.1.0"
+  },
+  "keywords": [
+    "git-worktree",
+    "localhost",
+    "dev-server",
+    "reverse-proxy",
+    "cookies",
+    "oauth",
+    "mcp",
+    "ai-agents"
+  ]
+}

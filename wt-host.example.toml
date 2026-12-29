@@ -1,10 +1,14 @@
-# Example wt-host.toml for a monorepo like Anara (TanStack Start / Vite + Better Auth)
-# or Next.js + Better Auth / NextAuth.
+# Example wt-host.toml committed at your repo root.
+# `wt-host run -- pnpm dev` walks upward from any subdirectory (e.g. apps/web/)
+# to inherit `repo`, `default_virtual_port`, `extra_virtual_ports`, and `https_port`.
 
 repo = "anara"
 proxy_port = 3000
+https_port = 3443
 control_port = 47300
 port_range_start = 41000
+default_virtual_port = 3000
+extra_virtual_ports = [42069] # e.g. TanStack devtools eventBus port
 spoof_localhost = true
 wake_timeout_ms = 30000
 

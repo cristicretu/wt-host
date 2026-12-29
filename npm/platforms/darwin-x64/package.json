@@ -1,0 +1,15 @@
+{
+  "name": "@wt-host/darwin-x64",
+  "version": "0.1.0",
+  "description": "Prebuilt macOS x64 binary for wt-host",
+  "license": "MIT",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin/"
+  ]
+}

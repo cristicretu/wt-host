@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WtHostConfig {
@@ -14,6 +14,10 @@ pub struct WtHostConfig {
     pub control_port: u16,
     #[serde(default = "default_port_range_start")]
     pub port_range_start: u16,
+    #[serde(default = "default_virtual_port")]
+    pub default_virtual_port: u16,
+    #[serde(default)]
+    pub extra_virtual_ports: Vec<u16>,
     #[serde(default = "default_true")]
     pub spoof_localhost: bool,
     #[serde(default = "default_wake_timeout_ms")]
@@ -119,6 +123,8 @@ impl Default for WtHostConfig {
             https_port: None,
             control_port: default_control_port(),
             port_range_start: default_port_range_start(),
+            default_virtual_port: default_virtual_port(),
+            extra_virtual_ports: Vec::new(),
             spoof_localhost: true,
             wake_timeout_ms: default_wake_timeout_ms(),
             default_worktree: None,
@@ -136,5 +142,24 @@ impl WtHostConfig {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         toml::from_str(&raw).map_err(|e| format!("failed to parse {}: {e}", path.display()))
+    }
+
+    /// Walk upward from `start_dir` to find the nearest `wt-host.toml`.
+    /// Lets `wt-host run -- pnpm dev` inside `apps/web/` inherit repo-level settings
+    /// (such as `repo = "anara"` and `extra_virtual_ports = [42069]`) automatically.
+    pub fn discover(start_dir: &Path) -> Option<(PathBuf, Self)> {
+        let mut cur = start_dir.canonicalize().ok().unwrap_or_else(|| start_dir.to_path_buf());
+        loop {
+            let candidate = cur.join("wt-host.toml");
+            if candidate.is_file() {
+                if let Ok(cfg) = Self::load(&candidate) {
+                    return Some((candidate, cfg));
+                }
+            }
+            if !cur.pop() {
+                break;
+            }
+        }
+        None
     }
 }

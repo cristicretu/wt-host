@@ -2,3 +2,6 @@
 .wt-host/
 *.log
 .DS_Store
+npm/platforms/*/bin/
+npm/wt-host/README.md
+node_modules/

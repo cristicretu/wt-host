@@ -9,7 +9,9 @@ use tokio::net::TcpListener;
 use wt_host::config::WtHostConfig;
 use wt_host::control::{bind_control_listener, serve_control_api};
 use wt_host::git::detect_git_context;
+use wt_host::mcp::run_mcp_stdio;
 use wt_host::proxy::{bind_proxy_listener, ProxyServer};
+use wt_host::setup::{run_doctor, run_setup, uninstall_launch_agent, SetupOptions};
 use wt_host::shim::ShimAssets;
 use wt_host::state::{default_runtime_dir, DaemonState, RegisterWorktreeRequest, StatusResponse};
 use wt_host::tls::{build_tls_acceptor, default_cert_dir, LocalCa};
@@ -84,10 +86,10 @@ enum Commands {
         /// Repo override (auto-detected from git common dir if omitted)
         #[arg(long)]
         repo: Option<String>,
-        /// Primary virtual port the app thinks it binds (default 3000)
-        #[arg(long, default_value_t = 3000)]
-        virtual_port: u16,
-        /// Additional virtual ports to virtualize (e.g. --map 42069 --map 4000)
+        /// Primary virtual port the app thinks it binds (defaults to wt-host.toml or 3000)
+        #[arg(long)]
+        virtual_port: Option<u16>,
+        /// Additional virtual ports to virtualize (merged with wt-host.toml extra_virtual_ports)
         #[arg(long = "map")]
         extra_virtual_ports: Vec<u16>,
         /// Disable Host/Origin localhost spoofing for this worktree
@@ -115,10 +117,10 @@ enum Commands {
         /// Working directory for the command
         #[arg(long)]
         cwd: Option<String>,
-        /// Primary virtual port (default 3000)
-        #[arg(long, default_value_t = 3000)]
-        virtual_port: u16,
-        /// Additional virtual ports to virtualize
+        /// Primary virtual port (defaults to wt-host.toml or 3000)
+        #[arg(long)]
+        virtual_port: Option<u16>,
+        /// Additional virtual ports to virtualize (merged with wt-host.toml extra_virtual_ports)
         #[arg(long = "map")]
         extra_virtual_ports: Vec<u16>,
         /// Idle sleep timeout in seconds (0 = never auto-sleep)
@@ -172,6 +174,48 @@ enum Commands {
         #[command(subcommand)]
         action: TlsCommands,
     },
+
+    /// One-time machine setup: trust local HTTPS CA, install macOS LaunchAgent, and install agent SKILL.md
+    Setup {
+        /// Skip trusting the local HTTPS Root CA
+        #[arg(long)]
+        no_tls: bool,
+        /// Skip installing the macOS login LaunchAgent
+        #[arg(long)]
+        no_daemon: bool,
+        /// Skip installing agent SKILL.md into ~/.agents/skills and ~/.claude/skills
+        #[arg(long)]
+        no_skills: bool,
+        /// HTTP proxy port for LaunchAgent (default 3000)
+        #[arg(long, default_value_t = 3000)]
+        port: u16,
+        /// HTTPS/HTTP2 proxy port for LaunchAgent (default 3443)
+        #[arg(long, default_value_t = 3443)]
+        https_port: u16,
+        /// Control API port for LaunchAgent (default 47300)
+        #[arg(long, default_value_t = 47300)]
+        control_port: u16,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Diagnose shim, daemon, CA cert, LaunchAgent, skills, and workspace wt-host.toml
+    Doctor {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Unload and remove the wt-host background LaunchAgent
+    Uninstall {
+        /// Also delete persisted ~/.wt-host/state.json
+        #[arg(long)]
+        purge: bool,
+    },
+
+    /// Run built-in JSON-RPC 2.0 MCP server over stdio for Claude Code, Codex, Cursor, and Diri
+    Mcp,
 
     /// Inspect or modify the live cookie-sharing graph
     Cookie {
@@ -454,16 +498,36 @@ async fn run(cli: Cli) -> Result<(), String> {
             cmd,
         } => {
             let cwd = std::env::current_dir().ok();
+            let discovered_cfg = cwd.as_deref().and_then(WtHostConfig::discover);
             let detected = cwd.as_deref().and_then(detect_git_context);
             let resolved_wt = worktree
                 .or_else(|| detected.as_ref().map(|d| d.worktree.clone()))
                 .ok_or_else(|| {
                     "could not auto-detect git worktree; pass `--worktree <name>`".to_string()
                 })?;
-            let resolved_repo = repo.or_else(|| detected.as_ref().map(|d| d.repo.clone()));
+            let resolved_repo = repo
+                .or_else(|| discovered_cfg.as_ref().map(|(_, c)| c.repo.clone()))
+                .or_else(|| detected.as_ref().map(|d| d.repo.clone()));
+            let resolved_vport = virtual_port
+                .or_else(|| discovered_cfg.as_ref().map(|(_, c)| c.default_virtual_port))
+                .unwrap_or(3000);
+            let mut merged_extra = discovered_cfg
+                .as_ref()
+                .map(|(_, c)| c.extra_virtual_ports.clone())
+                .unwrap_or_default();
+            for p in extra_virtual_ports {
+                if !merged_extra.contains(&p) {
+                    merged_extra.push(p);
+                }
+            }
+            let want_tls = tls
+                || discovered_cfg
+                    .as_ref()
+                    .and_then(|(_, c)| c.https_port)
+                    .is_some();
 
             if !no_auto_daemon {
-                ensure_daemon_running(&ctrl, resolved_repo.as_deref(), tls).await?;
+                ensure_daemon_running(&ctrl, resolved_repo.as_deref(), want_tls).await?;
             }
 
             let body = RegisterWorktreeRequest {
@@ -471,8 +535,8 @@ async fn run(cli: Cli) -> Result<(), String> {
                 repo: resolved_repo,
                 cwd: cwd.map(|p| p.display().to_string()),
                 command: vec![], // foreground runner owns the child process
-                virtual_port,
-                extra_virtual_ports,
+                virtual_port: resolved_vport,
+                extra_virtual_ports: merged_extra,
                 real_port: None,
                 idle_timeout_secs: 0,
                 spoof_localhost: if no_spoof { Some(false) } else { None },
@@ -497,7 +561,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                         })
                         .collect()
                 })
-                .unwrap_or_else(|| vec![(virtual_port, real_port)]);
+                .unwrap_or_else(|| vec![(resolved_vport, real_port)]);
             let cookie_peers: Vec<String> = resp_val["cookie_peers"]
                 .as_array()
                 .map(|arr| {
@@ -510,7 +574,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             let shim = ShimAssets::materialize(&default_runtime_dir())?;
             let child_env = shim.build_child_env(
                 &port_map,
-                virtual_port,
+                resolved_vport,
                 real_port,
                 &registered_name,
                 &reg_repo,
@@ -529,7 +593,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 registered_name,
                 public_url,
                 https_suffix,
-                virtual_port,
+                resolved_vport,
                 real_port,
                 if cookie_peers.is_empty() {
                     "isolated".to_string()
@@ -585,16 +649,35 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .as_ref()
                 .map(PathBuf::from)
                 .or_else(|| std::env::current_dir().ok());
+            let discovered_cfg = cwd_path.as_deref().and_then(WtHostConfig::discover);
             let detected = cwd_path.as_deref().and_then(detect_git_context);
             let resolved_wt = worktree
                 .or_else(|| detected.as_ref().map(|d| d.worktree.clone()))
                 .ok_or_else(|| {
                     "could not auto-detect git worktree; pass `--worktree <name>`".to_string()
                 })?;
-            let resolved_repo = repo.or_else(|| detected.as_ref().map(|d| d.repo.clone()));
+            let resolved_repo = repo
+                .or_else(|| discovered_cfg.as_ref().map(|(_, c)| c.repo.clone()))
+                .or_else(|| detected.as_ref().map(|d| d.repo.clone()));
+            let resolved_vport = virtual_port
+                .or_else(|| discovered_cfg.as_ref().map(|(_, c)| c.default_virtual_port))
+                .unwrap_or(3000);
+            let mut merged_extra = discovered_cfg
+                .as_ref()
+                .map(|(_, c)| c.extra_virtual_ports.clone())
+                .unwrap_or_default();
+            for p in extra_virtual_ports {
+                if !merged_extra.contains(&p) {
+                    merged_extra.push(p);
+                }
+            }
+            let want_tls = discovered_cfg
+                .as_ref()
+                .and_then(|(_, c)| c.https_port)
+                .is_some();
 
             if !no_auto_daemon {
-                ensure_daemon_running(&ctrl, resolved_repo.as_deref(), false).await?;
+                ensure_daemon_running(&ctrl, resolved_repo.as_deref(), want_tls).await?;
             }
 
             let body = RegisterWorktreeRequest {
@@ -602,8 +685,8 @@ async fn run(cli: Cli) -> Result<(), String> {
                 repo: resolved_repo,
                 cwd: cwd_path.map(|p| p.display().to_string()),
                 command: cmd,
-                virtual_port,
-                extra_virtual_ports,
+                virtual_port: resolved_vport,
+                extra_virtual_ports: merged_extra,
                 real_port: None,
                 idle_timeout_secs: idle_timeout,
                 spoof_localhost: if no_spoof { Some(false) } else { None },
@@ -807,6 +890,80 @@ async fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         },
+
+        Commands::Setup {
+            no_tls,
+            no_daemon,
+            no_skills,
+            port,
+            https_port,
+            control_port,
+            json,
+        } => {
+            let report = run_setup(SetupOptions {
+                trust_tls: !no_tls,
+                install_daemon: !no_daemon,
+                install_skills: !no_skills,
+                proxy_port: port,
+                https_port,
+                control_port,
+                cert_dir: None,
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!("wt-host setup complete:");
+                println!("  binary: {}", report.binary);
+                println!("  shim:   {}", report.shim_lib);
+                println!(
+                    "  CA:     {} (trusted={:?})",
+                    report.ca_cert, report.tls_trusted
+                );
+                if let Some(ref la) = report.launch_agent {
+                    println!("  daemon: LaunchAgent installed at {la}");
+                }
+                if !report.installed_skills.is_empty() {
+                    println!("  skills:");
+                    for s in &report.installed_skills {
+                        println!("    - {s}");
+                    }
+                }
+                println!(
+                    "\nAdd to your MCP config (Claude Code / Codex / Cursor / Diri):\n{}",
+                    serde_json::to_string_pretty(&report.mcp_config_snippet).unwrap()
+                );
+            }
+            Ok(())
+        }
+
+        Commands::Doctor { json } => {
+            let report = run_doctor(&ctrl).await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                for c in &report.checks {
+                    println!("[{:<4}] {:<18} {}", c.status, c.name, c.detail);
+                }
+            }
+            if !report.ok {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+
+        Commands::Uninstall { purge } => {
+            let removed = uninstall_launch_agent(purge)?;
+            if removed.is_empty() {
+                println!("wt-host: nothing to uninstall");
+            } else {
+                for r in removed {
+                    println!("removed {r}");
+                }
+            }
+            Ok(())
+        }
+
+        Commands::Mcp => run_mcp_stdio(ctrl).await,
 
         Commands::Cookie { action } => match action {
             CookieCommands::Status { json: _ } => {

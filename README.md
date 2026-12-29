@@ -23,46 +23,73 @@ Run 50 worktrees whose apps all hardcode `http://localhost:3000` (OAuth redirect
    - **Authoritative Cookie Graph:** Strips `Domain=` from backend `Set-Cookie` headers so browser cookies stay host-only (`__Host-` safe, zero accidental subdomain bleed), stores per-worktree jars with monotonic Lamport versioning, propagates writes and `Max-Age=0` deletions across configured graph edges, merges jars into upstream `Cookie` headers, and emits `Set-Cookie` headers to keep browser DevTools and `document.cookie` synchronized.
    - **Lazy wake & auto-sleep:** Managed worktrees start sleeping (`0` RAM/CPU), wake once under a single-flight lock while holding incoming HTTP/WS requests until the port accepts connections, and terminate their process group (`killpg`) after `idle_timeout_secs`.
 
-## Build
+## Install
+
+### Team / npm (No Rust Required)
+
+Install as a devDependency or invoke via `npx` / `pnpm exec` (uses platform optionalDependencies `@wt-host/darwin-arm64`, `@wt-host/darwin-x64`, `@wt-host/linux-x64-gnu`, `@wt-host/linux-arm64-gnu`):
 
 ```bash
-cargo build --release
-# Binary is at ./target/release/wt-host (self-contained with embedded shim + trampoline)
+pnpm add -D wt-host
+pnpm exec wt-host setup
+```
+
+### Direct Binary / Homebrew / Cargo
+
+```bash
+# curl installer (macOS arm64/x64, Linux x64/arm64)
+curl -fsSL https://raw.githubusercontent.com/anara/wt-host/main/scripts/install.sh | sh
+
+# or from source
+cargo install --path .
+```
+
+### One-Time Machine Setup
+
+```bash
+# Trusts the local HTTPS Root CA (no sudo on macOS), installs a login LaunchAgent
+# running `wt-host daemon --tls`, and installs SKILL.md for Claude Code / Codex / Diri:
+wt-host setup
+
+# Verify everything is healthy:
+wt-host doctor
 ```
 
 ## Quick Start
 
-Zero-config daily usage inside any git worktree (auto-detects repo & branch from `.git`, truncating >63-char branch names to valid RFC 1035 DNS labels, and auto-starts the background daemon if not running):
+Commit a 4-line `wt-host.toml` at your repo root so neither humans nor agents need flags:
+
+```toml
+repo = "anara"
+https_port = 3443
+extra_virtual_ports = [42069]
+```
+
+Then inside any git worktree (e.g. `apps/web/`), `wt-host run` walks up to find `wt-host.toml`, detects the current git branch (truncating >63-char branch names to valid RFC 1035 DNS labels), and auto-starts the daemon if needed:
 
 ```bash
 # Terminal 1 (inside worktree A)
-wt-host run --map 42069 -- pnpm dev
-# -> http://<branch-a>.anara.localhost:3000
+wt-host run -- pnpm dev
+# -> http://<branch-a>.anara.localhost:3000 | https://<branch-a>.anara.localhost:3443
 
 # Terminal 2 (inside worktree B)
-wt-host run --map 42069 -- pnpm dev
-# -> http://<branch-b>.anara.localhost:3000
+wt-host run -- pnpm dev
+# -> http://<branch-b>.anara.localhost:3000 | https://<branch-b>.anara.localhost:3443
 
 # Inspect active routes or open current worktree in browser
 wt-host ls
 wt-host open
+wt-host open --https
 ```
 
-### Local HTTPS + HTTP/2 (Optional)
+### Local HTTPS + HTTP/2
 
-Enable local TLS with ALPN HTTP/2 and dynamic SNI leaf certs signed by a persistent local Root CA (`~/.wt-host/certs/`):
+Local TLS uses a persistent Root CA (`~/.wt-host/certs/`) with dynamic SNI leaf certs for arbitrary subdomain depths (`*.anara.localhost`, `*.localhost`, `localhost`) and ALPN `["h2", "http/1.1"]`:
 
 ```bash
-# Trust the local Root CA in your macOS login keychain (no sudo required)
-wt-host tls trust
-
-# Start daemon with both HTTP (:3000) and HTTPS/HTTP2 (:3443)
-wt-host daemon --repo anara --port 3000 --tls
-# Or with custom HTTPS port:
-wt-host daemon --repo anara --port 3000 --https-port 8443
-
-# Open the HTTPS URL for the current worktree
-wt-host open --https
+wt-host tls trust                                    # trust CA in macOS login keychain (no sudo)
+wt-host daemon --repo anara --port 3000 --tls        # HTTP :3000 + HTTPS/HTTP2 :3443
+wt-host daemon --repo anara --https-port 8443        # custom HTTPS port
 ```
 
 ### Persistent State & Lazy Worktrees
@@ -74,10 +101,44 @@ Register lazy wake-on-request worktrees (or declare them in `wt-host.toml`, see 
 ```bash
 wt-host register --worktree feat-old \
   --cwd /path/to/repo/.worktrees/feat-old/apps/web \
-  --map 42069 \
   --idle-timeout 300 \
   -- pnpm dev
 ```
+
+## Agent Integration (MCP Server + Skill + Node SDK)
+
+- **Built-in MCP server (`wt-host mcp`):** Zero-dependency JSON-RPC 2.0 server over stdio exposing 10 tools (`wt_status`, `wt_worktree_info`, `wt_register`, `wt_remove`, `wt_wake`, `wt_sleep`, `wt_logs`, `wt_cookie_group`, `wt_cookie_link`, `wt_cookie_isolate`):
+
+```json
+{
+  "mcpServers": {
+    "wt-host": {
+      "command": "wt-host",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+- **Agent Skill:** `wt-host setup` installs [SKILL.md](SKILL.md) into `~/.agents/skills/wt-host/`, `~/.claude/skills/wt-host/`, and `~/.codex/skills/wt-host/`.
+- **Node / TypeScript SDK (`npm/wt-host`):**
+
+```ts
+import { status, cookieLink, registerWorktree, spawnWorktree } from "wt-host";
+
+await cookieLink({ from: "feat-a", to: "feat-b", bidirectional: true });
+const state = await status();
+```
+
+### Staging & Releasing npm Packages
+
+```bash
+# Stage local platform binary and sync versions from Cargo.toml
+cargo build --release
+node scripts/stage-npm.mjs
+```
+
+See [.github/workflows/release.yml](.github/workflows/release.yml) for automated cross-platform builds (macOS `arm64`/`x64`, Linux `x64`/`arm64`), GitHub Releases, and npm publishing.
 
 ## Cookie-Sharing Graph
 

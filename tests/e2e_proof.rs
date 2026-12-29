@@ -678,8 +678,10 @@ async fn proof_gate_3_lazy_wake_and_auto_sleep() {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(r.status(), 200);
-            r.json::<serde_json::Value>().await.unwrap()
+            let st = r.status();
+            let txt = r.text().await.unwrap();
+            assert_eq!(st, 200, "lazy-wt concurrent request failed: {st} {txt}");
+            serde_json::from_str::<serde_json::Value>(&txt).unwrap()
         }));
     }
     for f in futs {
@@ -1237,6 +1239,187 @@ async fn proof_gate_7_sip_absolute_path_node_guard_and_dns_limits() {
     assert_ne!(long_a, long_b, "hash suffix must keep long branches collision-free");
 
     h.shutdown().await;
+}
+
+/// Proof Gate 8:
+/// End-to-end verification of:
+/// 1) Built-in JSON-RPC 2.0 MCP server (`wt-host mcp`) over real stdio pipes
+/// 2) Parent-directory `wt-host.toml` auto-discovery (`repo` + `extra_virtual_ports`)
+/// 3) `wt-host doctor --json` diagnostic output
+#[tokio::test]
+async fn proof_gate_8_mcp_server_config_discovery_and_doctor() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let bin = env!("CARGO_BIN_EXE_wt-host");
+    let node_script = TestHarness::script_path("node_server.mjs");
+
+    // 1. Verify parent-dir `wt-host.toml` discovery
+    let tmp_repo = std::env::temp_dir().join(format!("wt-host-cfg-disc-{}", std::process::id()));
+    let nested = tmp_repo.join("apps").join("web").join("src");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(
+        tmp_repo.join("wt-host.toml"),
+        "repo = \"anara\"\nextra_virtual_ports = [42069, 4000]\n",
+    )
+    .unwrap();
+    let (found_path, found_cfg) =
+        WtHostConfig::discover(&nested).expect("must discover parent wt-host.toml");
+    assert_eq!(found_path.file_name().unwrap(), "wt-host.toml");
+    assert_eq!(found_cfg.repo, "anara");
+    assert_eq!(found_cfg.extra_virtual_ports, vec![42069, 4000]);
+
+    // 2. Start daemon + exercise `wt-host mcp` over real stdio pipes!
+    let h = TestHarness::start().await;
+    let ctrl_url = format!("http://127.0.0.1:{}", h.control_port);
+
+    let mut mcp = tokio::process::Command::new(bin)
+        .args(["--control", &ctrl_url, "mcp"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn wt-host mcp");
+
+    let mut mcp_in = mcp.stdin.take().unwrap();
+    let mut mcp_out = BufReader::new(mcp.stdout.take().unwrap()).lines();
+
+    async fn rpc(
+        stdin: &mut tokio::process::ChildStdin,
+        stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        req: serde_json::Value,
+    ) -> serde_json::Value {
+        let line = format!("{}\n", req);
+        stdin.write_all(line.as_bytes()).await.unwrap();
+        stdin.flush().await.unwrap();
+        let resp_line = stdout
+            .next_line()
+            .await
+            .unwrap()
+            .expect("mcp stdout closed early");
+        serde_json::from_str(&resp_line).expect("valid json-rpc response")
+    }
+
+    let init = rpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "wt-host");
+
+    let list = rpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 10);
+
+    // Register a real Node server via MCP `wt_register`
+    let reg = rpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "wt_register",
+                "arguments": {
+                    "name": "mcp-wt",
+                    "command": ["node", node_script],
+                    "virtual_port": 3000,
+                    "start_now": true
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(reg["result"]["isError"], false);
+
+    // Link cookie edge via MCP `wt_cookie_link`
+    let link = rpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "wt_cookie_link",
+                "arguments": { "from": "mcp-wt", "to": "peer-wt", "bidirectional": true }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(link["result"]["isError"], false);
+
+    // Query `wt_status` via MCP and confirm worktree + cookie peer
+    let st_call = rpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "wt_status", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(st_call["result"]["isError"], false);
+    let st_payload: serde_json::Value =
+        serde_json::from_str(st_call["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let wt = st_payload["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == "mcp-wt")
+        .expect("mcp-wt in status");
+    assert_eq!(wt["cookie_peers"], serde_json::json!(["peer-wt"]));
+
+    // Query `wt_worktree_info` pointing at our nested dir with `wt-host.toml`
+    let info_call = rpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "wt_worktree_info", "arguments": { "cwd": nested.to_string_lossy() } }
+        }),
+    )
+    .await;
+    assert_eq!(info_call["result"]["isError"], false);
+    let info_payload: serde_json::Value =
+        serde_json::from_str(info_call["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(info_payload["discovered_config"]["repo"], "anara");
+    assert_eq!(
+        info_payload["discovered_config"]["extra_virtual_ports"],
+        serde_json::json!([42069, 4000])
+    );
+
+    // 3. Verify `wt-host doctor --json` against live daemon
+    let doc_out = tokio::process::Command::new(bin)
+        .args(["--control", &ctrl_url, "doctor", "--json"])
+        .output()
+        .await
+        .expect("doctor --json");
+    assert!(doc_out.status.success());
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert_eq!(doc_json["ok"], true);
+    let daemon_chk = doc_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "daemon")
+        .unwrap();
+    assert_eq!(daemon_chk["status"], "ok");
+
+    drop(mcp_in);
+    let _ = mcp.wait().await;
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&tmp_repo);
 }
 
 
