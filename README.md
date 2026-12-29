@@ -31,7 +31,7 @@ Alternative installs:
 
 ```bash
 # Direct binary (macOS / Linux)
-curl -fsSL https://raw.githubusercontent.com/<owner>/wt-host/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/cristicretu/wt-host/main/scripts/install.sh | sh
 
 # From source (Rust)
 cargo install --path .

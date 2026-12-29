@@ -71,10 +71,8 @@ jobs:
 
   publish-npm:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v') && env.NPM_TOKEN != ''
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    env:
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -87,6 +85,10 @@ jobs:
 
       - name: Stage platform packages and publish
         run: |
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "NPM_TOKEN secret is not set; skipping npm publish."
+            exit 0
+          fi
           for pkg in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu; do
             node scripts/stage-npm.mjs --target "$pkg" --bin "artifacts/wt-host-${pkg}/wt-host"
             (cd "npm/platforms/${pkg}" && npm publish --access public)

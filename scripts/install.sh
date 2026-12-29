@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 set -eu
 
-REPO="${WT_HOST_GITHUB_REPO:-wt-host/wt-host}"
+REPO="${WT_HOST_GITHUB_REPO:-cristicretu/wt-host}"
 VERSION="${WT_HOST_VERSION:-latest}"
 INSTALL_DIR="${WT_HOST_INSTALL_DIR:-$HOME/.local/bin}"
 

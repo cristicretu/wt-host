@@ -9,10 +9,10 @@ const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const PLATFORM_PACKAGES = {
-  "darwin-arm64": "@wt-host/darwin-arm64",
-  "darwin-x64": "@wt-host/darwin-x64",
-  "linux-x64": "@wt-host/linux-x64-gnu",
-  "linux-arm64": "@wt-host/linux-arm64-gnu",
+  "darwin-arm64": "wt-host-darwin-arm64",
+  "darwin-x64": "wt-host-darwin-x64",
+  "linux-x64": "wt-host-linux-x64-gnu",
+  "linux-arm64": "wt-host-linux-arm64-gnu",
 };
 
 export function resolveBinaryPath() {
@@ -31,7 +31,7 @@ export function resolveBinaryPath() {
     const localPlatformBin = path.resolve(
       __dirname,
       "../../platforms",
-      pkg.replace("@wt-host/", ""),
+      pkg.replace(/^wt-host-/, ""),
       "bin/wt-host"
     );
     if (fs.existsSync(localPlatformBin)) {

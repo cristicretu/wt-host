@@ -8,9 +8,8 @@
 
 ## One-Time Setup Before Your First Public Release
 
-1. **Create the npm scope** (either create the `@wt-host` npm org on npmjs.com, or rename `@wt-host/*` in `npm/wt-host/package.json`, `npm/wt-host/bin/wt-host.js`, and `npm/platforms/*/package.json` to your own npm scope).
-2. **Add `NPM_TOKEN`** (an npm automation token with publish permission) to your GitHub repo secrets (`Settings -> Secrets and variables -> Actions -> NPM_TOKEN`).
-3. **Update repo URLs** in `scripts/install.sh` and `packaging/homebrew/wt-host.rb` to match your GitHub `owner/wt-host`.
+1. **Add `NPM_TOKEN`** (an npm granular access token with publish permission for `wt-host` and `wt-host-*` packages) to `cristicretu/wt-host` GitHub Actions secrets (`gh secret set NPM_TOKEN --repo cristicretu/wt-host`).
+2. All 5 packages (`wt-host`, `wt-host-darwin-arm64`, `wt-host-darwin-x64`, `wt-host-linux-x64-gnu`, `wt-host-linux-arm64-gnu`) are unscoped — no npm organization setup needed.
 
 ## Publishing a New Version
 

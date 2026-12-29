@@ -1,19 +1,14 @@
 {
-  "name": "@wt-host/darwin-x64",
+  "name": "wt-host-darwin-x64",
   "version": "0.1.0",
   "description": "Prebuilt macOS x64 binary for wt-host",
   "license": "MIT",
-  "publishConfig": {
-    "access": "public"
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cristicretu/wt-host.git"
   },
-  "os": [
-    "darwin"
-  ],
-  "cpu": [
-    "x64"
-  ],
-  "files": [
-    "bin/",
-    "LICENSE"
-  ]
+  "publishConfig": { "access": "public" },
+  "os": ["darwin"],
+  "cpu": ["x64"],
+  "files": ["bin/", "LICENSE"]
 }
