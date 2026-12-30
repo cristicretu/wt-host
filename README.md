@@ -164,12 +164,18 @@ See [RELEASING.md](RELEASING.md) for npm and GitHub Release publishing steps.
 
 ## Curly Stack
 
-wt-host is one of five small dev tools that all live on localhost. These are the others:
+wt-host is one of the five small dev tools in [Curly Stack](https://stack.cretu.dev). These are the others:
 
 <a href="https://github.com/cristicretu/gh-mount"><img src="https://raw.githubusercontent.com/cristicretu/gh-mount/main/.github/figure.webp" alt="gh-mount" width="150"></a>
 <a href="https://github.com/cristicretu/npm-mount"><img src="https://raw.githubusercontent.com/cristicretu/npm-mount/main/.github/figure.webp" alt="npm-mount" width="150"></a>
 <a href="https://github.com/cristicretu/tab-fs"><img src="https://raw.githubusercontent.com/cristicretu/tab-fs/main/.github/figure.webp" alt="tab-fs" width="150"></a>
 <a href="https://github.com/cristicretu/p2p-localhost"><img src="https://raw.githubusercontent.com/cristicretu/p2p-localhost/main/.github/figure.webp" alt="p2p-localhost" width="150"></a>
+
+To install all five:
+
+```bash
+curl -fsSL https://stack.cretu.dev/install.sh | sh
+```
 
 ## License
 
