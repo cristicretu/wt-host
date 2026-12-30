@@ -14,7 +14,7 @@ use wt_host::proxy::{bind_proxy_listener, ProxyServer};
 use wt_host::setup::{run_doctor, run_init, run_setup, uninstall_launch_agent, SetupOptions};
 use wt_host::shim::ShimAssets;
 use wt_host::state::{
-    default_runtime_dir, DaemonState, ReadinessResult, RegisterWorktreeRequest, StatusResponse,
+    default_runtime_dir, AutoStarted, DaemonState, ReadinessResult, RegisterWorktreeRequest, StatusResponse,
 };
 use wt_host::tls::{build_tls_acceptor, default_cert_dir, LocalCa};
 
@@ -81,6 +81,9 @@ enum Commands {
         /// Disable Host/Origin localhost spoofing by default
         #[arg(long)]
         no_spoof: bool,
+        /// Set by `wt-host run`, which starts such a daemon again if it crashes
+        #[arg(long, hide = true)]
+        auto_started: bool,
     },
 
     /// Run a dev server command inside a virtualized localhost:3000 worktree (auto-detects git branch/repo & auto-starts daemon)
@@ -410,6 +413,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             state_file,
             no_persist,
             no_spoof,
+            auto_started,
         } => {
             let mut cfg = match config {
                 Some(p) => WtHostConfig::load(&p)?,
@@ -464,7 +468,14 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .map(PathBuf::from)
                 .unwrap_or_else(default_cert_dir);
             let initial_worktrees = cfg.worktrees.clone();
+            let control_port = cfg.control_port;
             let state = DaemonState::from_config(cfg, None)?;
+            if auto_started {
+                let _ = state.auto_started.set(AutoStarted {
+                    args: std::env::args().skip(1).collect(),
+                    cwd: std::env::current_dir().unwrap_or_default(),
+                });
+            }
 
             // Restore persisted cookie graph, jars, and managed worktrees before applying config overrides.
             if let Err(e) = state.restore_persisted_state().await {
@@ -575,6 +586,8 @@ async fn run(cli: Cli) -> Result<(), String> {
 
             wait_for_shutdown_signal().await;
             eprintln!("wt-host daemon shutting down...");
+            // Tells the servers that still run that this is no crash
+            let _ = std::fs::write(goodbye_path(control_port), &state.instance);
             reaper.abort();
             state.shutdown_all().await;
             Ok(())
@@ -721,7 +734,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 res = child.wait() => {
                     res.map(|s| s.code().unwrap_or(0)).unwrap_or(1)
                 }
-                _ = keep_registered(&ctrl, &running, real_port) => unreachable!(),
+                _ = keep_registered(&ctrl, &running, real_port, !no_auto_daemon) => unreachable!(),
                 signal = wait_for_shutdown_signal() => {
                     stop_process_tree(&mut child, signal).await;
                     128 + signal
@@ -1358,26 +1371,62 @@ async fn run(cli: Cli) -> Result<(), String> {
     }
 }
 
-/// Register a running server again when the daemon that knew it was restarted (after an update or a
-/// crash), or when a second run took over its name and has ended. Never returns.
+/// Look after a running server: start the daemon again if it crashed, and register the server again
+/// when the daemon that knew it was replaced (after a crash or an update), or when a second run took
+/// over its name and has ended. Never returns.
 ///
-/// A name that `wt-host remove` took away stays away.
-async fn keep_registered(ctrl: &str, running: &RegisterWorktreeRequest, real_port: u16) {
+/// A name that `wt-host remove` took away stays away, and so does a daemon that was stopped.
+async fn keep_registered(
+    ctrl: &str,
+    running: &RegisterWorktreeRequest,
+    real_port: u16,
+    restart_daemon: bool,
+) {
     let health_url = format!("{ctrl}/api/health");
     let worktree_url = format!("{ctrl}/api/worktrees/{}", running.name);
+    let control_port = parse_port_from_url(ctrl).unwrap_or(47300);
     let instance_of = |health: &serde_json::Value| health["instance"].as_str().map(str::to_string);
 
-    let mut known_instance = match http_request_json::<()>("GET", &health_url, None).await {
-        Ok(health) => instance_of(&health),
-        Err(_) => None,
-    };
+    let mut last_health = http_request_json::<()>("GET", &health_url, None).await.ok();
+    let mut known_instance = last_health.as_ref().and_then(instance_of);
     let mut taken_over = false;
+    let mut healthy_since = Instant::now();
+    let mut pause = Duration::ZERO; // between attempts, longer every time if it keeps crashing
+    let mut next_attempt = Instant::now();
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let Ok(health) = http_request_json::<()>("GET", &health_url, None).await else {
-            continue;
+        let health = match http_request_json::<()>("GET", &health_url, None).await {
+            Ok(health) => health,
+            Err(_) => {
+                let started = last_health
+                    .as_ref()
+                    .and_then(|h| serde_json::from_value::<AutoStarted>(h["auto_started"].clone()).ok());
+                let Some(started) = started.filter(|_| restart_daemon) else {
+                    continue;
+                };
+                let gone = tokio::net::TcpStream::connect(("127.0.0.1", control_port)).await.is_err();
+                let said_goodbye = std::fs::read_to_string(goodbye_path(control_port)).ok()
+                    == last_health.as_ref().and_then(instance_of);
+                if !gone || said_goodbye || Instant::now() < next_attempt {
+                    continue;
+                }
+                if healthy_since.elapsed() > Duration::from_secs(60) {
+                    pause = Duration::ZERO;
+                }
+                match start_daemon(ctrl, &started).await {
+                    Ok(true) => eprintln!("wt-host: the daemon had crashed and is running again"),
+                    Ok(false) => {} // another run was faster
+                    Err(e) if pause.is_zero() => eprintln!("wt-host: the daemon crashed. {e}"),
+                    Err(_) => {}
+                }
+                pause = (pause * 2).clamp(Duration::from_secs(2), Duration::from_secs(60));
+                next_attempt = Instant::now() + pause;
+                healthy_since = Instant::now();
+                continue;
+            }
         };
         let instance = instance_of(&health);
+        last_health = Some(health);
         match http_request_json::<()>("GET", &worktree_url, None).await {
             Ok(current) => {
                 taken_over = current["real_port"] != real_port;
@@ -1398,82 +1447,95 @@ async fn keep_registered(ctrl: &str, running: &RegisterWorktreeRequest, real_por
     }
 }
 
-/// If the daemon is not already responding at `ctrl`, spawn it detached in the background and
-/// wait up to 3s for `/api/health`.
-async fn ensure_daemon_running(
-    ctrl: &str,
-    repo: Option<&str>,
-    tls: bool,
-) -> Result<(), String> {
-    if http_request_json::<serde_json::Value>("GET", &format!("{ctrl}/api/health"), None)
-        .await
-        .is_ok()
-    {
+/// Where a daemon leaves its instance when it is stopped, as opposed to crashing.
+fn goodbye_path(control_port: u16) -> PathBuf {
+    default_runtime_dir().join(format!("stopped-{control_port}"))
+}
+
+/// If the daemon is not already responding at `ctrl`, start one in the background.
+async fn ensure_daemon_running(ctrl: &str, repo: Option<&str>, tls: bool) -> Result<(), String> {
+    if is_healthy(ctrl).await {
         return Ok(());
     }
-
     let control_port = parse_port_from_url(ctrl).unwrap_or(47300);
-    let exe = std::env::current_exe().map_err(|e| format!("cannot locate wt-host binary: {e}"))?;
-
-    let log_dir = default_runtime_dir()
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(default_runtime_dir);
-    let _ = std::fs::create_dir_all(&log_dir);
-    let log_path = log_dir.join("daemon.log");
-    let log_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .ok();
-
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("daemon")
-        .arg("--control-port")
-        .arg(control_port.to_string());
+    let mut args: Vec<String> = ["daemon", "--auto-started", "--control-port"].map(Into::into).into();
+    args.push(control_port.to_string());
     if let Some(r) = repo {
-        cmd.arg("--repo").arg(r);
+        args.extend(["--repo".into(), r.into()]);
     }
     if tls {
-        cmd.arg("--tls");
+        args.push("--tls".into());
     }
-    cmd.stdin(Stdio::null());
-    if let Some(f) = log_file {
-        let f2 = f.try_clone().ok();
-        cmd.stdout(Stdio::from(f));
-        if let Some(f2) = f2 {
-            cmd.stderr(Stdio::from(f2));
-        } else {
-            cmd.stderr(Stdio::null());
+    let how = AutoStarted {
+        args,
+        cwd: std::env::current_dir().unwrap_or_default(),
+    };
+    if start_daemon(ctrl, &how).await? {
+        eprintln!("wt-host: auto-started daemon (log: {})", daemon_log_path().display());
+    }
+    Ok(())
+}
+
+async fn is_healthy(ctrl: &str) -> bool {
+    http_request_json::<()>("GET", &format!("{ctrl}/api/health"), None)
+        .await
+        .is_ok()
+}
+
+fn daemon_log_path() -> PathBuf {
+    let runtime = default_runtime_dir();
+    runtime.parent().unwrap_or(&runtime).join("daemon.log")
+}
+
+/// Start a detached daemon and wait up to 4s until it answers. Returns false when somebody else
+/// started it in the meantime: servers in several worktrees notice a crash at the same moment.
+async fn start_daemon(ctrl: &str, how: &AutoStarted) -> Result<bool, String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let control_port = parse_port_from_url(ctrl).unwrap_or(47300);
+    let _ = std::fs::create_dir_all(default_runtime_dir());
+    let lock = std::fs::File::create(default_runtime_dir().join(format!("starting-{control_port}")))
+        .map_err(|e| format!("cannot write to {}: {e}", default_runtime_dir().display()))?;
+    let waiting_since = Instant::now();
+    // Held until this function returns, and given back by the system if we are killed
+    while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if waiting_since.elapsed() > Duration::from_secs(6) {
+            break;
         }
-    } else {
-        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if is_healthy(ctrl).await {
+        return Ok(false);
     }
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate wt-host binary: {e}"))?;
+    let log_path = daemon_log_path();
+    let log = || {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .map_or_else(|_| Stdio::null(), Stdio::from)
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(&how.args).stdin(Stdio::null()).stdout(log()).stderr(log());
+    if how.cwd.is_dir() {
+        cmd.current_dir(&how.cwd);
     }
-
-    cmd.spawn()
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut daemon = cmd
+        .spawn()
         .map_err(|e| format!("failed to auto-start wt-host daemon: {e}"))?;
 
     let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        if http_request_json::<serde_json::Value>("GET", &format!("{ctrl}/api/health"), None)
-            .await
-            .is_ok()
-        {
-            eprintln!("wt-host: auto-started daemon (log: {})", log_path.display());
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
+    while !is_healthy(ctrl).await {
+        if Instant::now() >= deadline || matches!(daemon.try_wait(), Ok(Some(_))) {
             return Err(format!(
                 "auto-started daemon did not become healthy at {ctrl}; inspect {}",
                 log_path.display()
@@ -1481,6 +1543,9 @@ async fn ensure_daemon_running(
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // Nobody waits for it otherwise, and after a crash it would stay around as a zombie
+    std::thread::spawn(move || daemon.wait());
+    Ok(true)
 }
 
 fn parse_port_from_url(url: &str) -> Option<u16> {

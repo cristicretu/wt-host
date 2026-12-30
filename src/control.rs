@@ -133,7 +133,11 @@ async fn handle_control(state: Arc<DaemonState>, req: Request<Incoming>) -> Resp
             )))
             .unwrap(),
         (Method::GET, "/api/health") => {
-            json_ok(&serde_json::json!({ "ok": true, "instance": state.instance }))
+            json_ok(&serde_json::json!({
+                "ok": true,
+                "instance": state.instance,
+                "auto_started": state.auto_started.get(),
+            }))
         }
         (Method::GET, "/api/status") => {
             let mut buf = Vec::with_capacity(8192);

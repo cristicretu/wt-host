@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{Ipv6Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -329,6 +330,14 @@ pub struct DaemonState {
     port_allocator: Mutex<PortAllocator>,
     /// Differs for every start of the daemon.
     pub instance: String,
+    /// Set when `wt-host run` started this daemon by itself: how, so that it can do so again after a crash.
+    pub auto_started: OnceLock<AutoStarted>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutoStarted {
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
 }
 
 struct PortAllocator {
@@ -487,6 +496,7 @@ impl DaemonState {
             metrics: DaemonMetrics::default(),
             port_allocator: Mutex::new(PortAllocator::new(cfg.port_range_start)),
             instance: format!("{}-{}", std::process::id(), now_unix_ms()),
+            auto_started: OnceLock::new(),
         });
 
         Ok(state)
