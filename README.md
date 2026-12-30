@@ -1,3 +1,5 @@
+<img src=".github/header.webp" alt="wt-host. Every branch gets localhost:3000." width="100%">
+
 # wt-host
 
 Local dev server router, transparent `localhost:3000` socket virtualization engine, local HTTPS/HTTP2 proxy, single-daemon MCP server, and programmable cookie-sharing graph for parallel git worktrees.
@@ -159,6 +161,15 @@ Measured on `darwin arm64` (Apple M4 Max, Node `v24.9.0`, release build, 50 regi
 - **Shared HTTP MCP (`POST /mcp`):** `31,212 RPS` across 50 concurrent agents on 1 daemon (`wt_status` `0.11 ms` p50, `wt_worktree_info` `0.12 ms` p50).
 
 See [RELEASING.md](RELEASING.md) for npm and GitHub Release publishing steps.
+
+## Curly Stack
+
+wt-host is one of five small dev tools that all live on localhost. These are the others:
+
+<a href="https://github.com/cristicretu/gh-mount"><img src="https://raw.githubusercontent.com/cristicretu/gh-mount/main/.github/figure.webp" alt="gh-mount" width="150"></a>
+<a href="https://github.com/cristicretu/npm-mount"><img src="https://raw.githubusercontent.com/cristicretu/npm-mount/main/.github/figure.webp" alt="npm-mount" width="150"></a>
+<a href="https://github.com/cristicretu/tab-fs"><img src="https://raw.githubusercontent.com/cristicretu/tab-fs/main/.github/figure.webp" alt="tab-fs" width="150"></a>
+<a href="https://github.com/cristicretu/p2p-localhost"><img src="https://raw.githubusercontent.com/cristicretu/p2p-localhost/main/.github/figure.webp" alt="p2p-localhost" width="150"></a>
 
 ## License
 
