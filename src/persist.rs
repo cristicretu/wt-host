@@ -1,4 +1,4 @@
-use crate::cookie_graph::{CookieEdge, CookieGroup, StoredCookie};
+use crate::cookie_graph::{BrowserId, CookieEdge, CookieGroup, StoredCookie};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -21,8 +21,9 @@ pub struct PersistedCookies {
     pub default_transitive: bool,
     pub groups: BTreeMap<String, CookieGroup>,
     pub links: Vec<CookieEdge>,
-    /// worktree -> list of stored cookies (expired entries pruned on save/load)
-    pub jars: BTreeMap<String, Vec<StoredCookie>>,
+    // Deliberately ignore legacy "jars" with no browser ownership.
+    #[serde(default)]
+    pub browser_jars: BTreeMap<String, BTreeMap<BrowserId, Vec<StoredCookie>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

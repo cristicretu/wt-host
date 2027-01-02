@@ -73,6 +73,8 @@ Inside the process tree, `bind(3000)` and loopback `connect(3000)` are transpare
 
 ## Configure Cookie-Sharing Topologies at Runtime
 
+Sharing applies within a browser profile. Use full worktree URLs under the same repo domain and retain the HttpOnly `wt_host_browser` cookie across requests. For multi-user QA, use separate browser profiles or cookie stores.
+
 ```bash
 # All worktrees isolated (default)
 wt-host cookie isolate

@@ -1,3 +1,4 @@
+use crate::cookie_graph::{BrowserId, BROWSER_COOKIE};
 use crate::state::{connect_loopback, strip_port, DaemonState, WorktreeEntry};
 use bytes::Bytes;
 use http::header::{
@@ -27,6 +28,75 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
+
+/// The proxy's private cookie selects a profile, never an upstream application cookie.
+/// Capture the dirty bit from the same immutable view used to build this request.
+struct BrowserCookies {
+    id: Option<BrowserId>,
+    dirty: bool,
+    canonical: bool,
+}
+
+impl BrowserCookies {
+    fn prepare(req: &mut Request<Incoming>, entry: &WorktreeEntry, canonical: bool) -> Self {
+        let mut browser = Self {
+            id: None,
+            dirty: false,
+            canonical,
+        };
+        let headers = req.headers();
+        let Some(first) = headers.get(COOKIE) else {
+            return browser;
+        };
+        // HTTP/2 may split cookies across multiple fields.
+        if headers.get_all(COOKIE).iter().nth(1).is_none()
+            && first.to_str().is_ok_and(|s| !s.contains(BROWSER_COOKIE))
+        {
+            return browser;
+        }
+
+        let mut clean = String::with_capacity(first.as_bytes().len());
+        let mut seen = false;
+        for value in headers.get_all(COOKIE) {
+            let Ok(raw) = value.to_str() else { continue };
+            for pair in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some((name, value)) = pair.split_once('=') {
+                    if name.trim() == BROWSER_COOKIE {
+                        // Reject ambiguous markers rather than picking a profile by order.
+                        browser.id = if !seen
+                            && value.len() == 32
+                            && value.bytes().all(|b| b.is_ascii_hexdigit())
+                        {
+                            BrowserId::from_str_radix(value, 16).ok()
+                        } else {
+                            None
+                        };
+                        seen = true;
+                        continue;
+                    }
+                }
+                if !clean.is_empty() {
+                    clean.push_str("; ");
+                }
+                clean.push_str(pair);
+            }
+        }
+
+        let cookie = if let Some(view) = browser.id.and_then(|id| entry.load_jar_view(id)) {
+            browser.dirty = view.has_dirty;
+            view.merge_cookie_header_hv(req.uri().path(), (!clean.is_empty()).then_some(&clean))
+        } else if clean.is_empty() {
+            None
+        } else {
+            HeaderValue::from_maybe_shared(clean).ok()
+        };
+        req.headers_mut().remove(COOKIE);
+        if let Some(value) = cookie {
+            req.headers_mut().insert(COOKIE, value);
+        }
+        browser
+    }
+}
 
 /// Zero-DNS loopback connector that transparently handles IPv4 (`127.0.0.1`),
 /// IPv6-only (`[::1]`, e.g. Vite `host: 'localhost'` on macOS), and dual-stack backends.
@@ -207,7 +277,7 @@ impl ProxyServer {
 
     async fn handle_request(
         self: Arc<Self>,
-        req: Request<Incoming>,
+        mut req: Request<Incoming>,
         is_https: bool,
     ) -> Response<ProxyBody> {
         self.state
@@ -253,7 +323,6 @@ impl ProxyServer {
         let host_no_port = host_header_opt.map(strip_port).unwrap_or("");
 
         // 1. O(1) zero-alloc route resolution (subdomain fast path vs bare localhost OAuth callback).
-        let mut is_oauth_callback = false;
         let entry: Option<Arc<WorktreeEntry>> = if !is_bare_localhost_ci(host_no_port) {
             self.state.resolve_host_fast(host_header_opt.unwrap_or(""))
         } else {
@@ -267,12 +336,20 @@ impl ProxyServer {
                 .resolve_callback(&path, query.as_deref());
 
             if let Some(flow) = oauth_match {
-                is_oauth_callback = true;
                 self.state
                     .metrics
                     .oauth_callbacks_routed
                     .fetch_add(1, Ordering::Relaxed);
-                self.state.get_worktree(&flow.worktree).await
+                // Bare localhost has no repo-scoped browser cookie. Let the browser
+                // present it on the worktree host, even for callbacks without state.
+                // A state or path match alone must never grant access to a jar.
+                let pq = req.uri().path_and_query().map_or("/", |p| p.as_str());
+                return Response::builder()
+                    .status(StatusCode::TEMPORARY_REDIRECT)
+                    .header(LOCATION, format!("{}{pq}", flow.public_origin))
+                    .header("cache-control", "no-store")
+                    .body(empty_body())
+                    .unwrap();
             } else if let Some(def_name) = self.state.default_worktree.read().await.clone() {
                 self.state.get_worktree(&def_name).await
             } else {
@@ -329,6 +406,9 @@ impl ProxyServer {
             );
         }
 
+        let canonical = host_no_port.eq_ignore_ascii_case(entry.host());
+        let browser = BrowserCookies::prepare(&mut req, &entry, canonical);
+
         // 3. Detect WebSocket upgrade and proxy bidirectionally.
         if is_websocket_upgrade(&req) {
             self.state
@@ -336,12 +416,12 @@ impl ProxyServer {
                 .websocket_upgrades
                 .fetch_add(1, Ordering::Relaxed);
             return self
-                .handle_websocket_upgrade(req, entry, is_https, incoming_hops)
+                .handle_websocket_upgrade(req, entry, browser, is_https, incoming_hops)
                 .await;
         }
 
-        // 4. Regular HTTP/1.1 or HTTP/2 reverse proxy with precomputed Header Spoofing + Lock-Free Cookie Jar.
-        self.handle_http_proxy(req, entry, is_oauth_callback, is_https, incoming_hops)
+        // 4. Regular HTTP/1.1 or HTTP/2 reverse proxy.
+        self.handle_http_proxy(req, entry, browser, is_https, incoming_hops)
             .await
     }
 
@@ -349,7 +429,7 @@ impl ProxyServer {
         &self,
         mut req: Request<Incoming>,
         entry: Arc<WorktreeEntry>,
-        is_oauth_callback: bool,
+        browser: BrowserCookies,
         is_https: bool,
         incoming_hops: u8,
     ) -> Response<ProxyBody> {
@@ -358,7 +438,6 @@ impl ProxyServer {
             .path_and_query()
             .cloned()
             .unwrap_or_else(|| PathAndQuery::from_static("/"));
-        let req_path = pq.path();
 
         // Build upstream URI directly from precomputed Authority — zero string formatting!
         // Always speak HTTP/1.1 to the local backend even when the client connected via HTTP/2.
@@ -376,11 +455,10 @@ impl ProxyServer {
         };
         *req.uri_mut() = upstream_uri;
 
-        // Synchronous, lock-free request header rewriting + per-worktree jar merge!
+        // Synchronous request header rewriting.
         self.rewrite_request_headers_fast(
             req.headers_mut(),
             &entry,
-            req_path,
             is_https,
             incoming_hops,
         );
@@ -412,7 +490,7 @@ impl ProxyServer {
             parts.headers.remove(UPGRADE);
         }
 
-        self.rewrite_response_headers(&mut parts, &entry, is_oauth_callback, is_https)
+        self.rewrite_response_headers(&mut parts, &entry, browser, is_https)
             .await;
 
         Response::from_parts(parts, body.boxed())
@@ -422,6 +500,7 @@ impl ProxyServer {
         &self,
         mut req: Request<Incoming>,
         entry: Arc<WorktreeEntry>,
+        browser: BrowserCookies,
         is_https: bool,
         incoming_hops: u8,
     ) -> Response<ProxyBody> {
@@ -478,7 +557,6 @@ impl ProxyServer {
         self.rewrite_request_headers_fast(
             up_req.headers_mut(),
             &entry,
-            pq.path(),
             is_https,
             incoming_hops,
         );
@@ -490,20 +568,15 @@ impl ProxyServer {
             }
         };
 
-        if up_resp.status() != StatusCode::SWITCHING_PROTOCOLS {
-            let (mut parts, body) = up_resp.into_parts();
-            self.rewrite_response_headers(&mut parts, &entry, false, is_https)
-                .await;
+        let upstream_upgrade = hyper::upgrade::on(&mut up_resp);
+        let (mut parts, body) = up_resp.into_parts();
+        self.rewrite_response_headers(&mut parts, &entry, browser, is_https)
+            .await;
+        if parts.status != StatusCode::SWITCHING_PROTOCOLS {
             return Response::from_parts(parts, body.boxed());
         }
 
-        let mut client_resp = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
-        for (k, v) in up_resp.headers() {
-            client_resp = client_resp.header(k, v);
-        }
-
         let client_upgrade = hyper::upgrade::on(&mut req);
-        let upstream_upgrade = hyper::upgrade::on(&mut up_resp);
         let entry_for_ws = Arc::clone(&entry);
 
         tokio::spawn(async move {
@@ -522,9 +595,7 @@ impl ProxyServer {
             }
         });
 
-        client_resp
-            .body(empty_body())
-            .unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "ws build failed"))
+        Response::from_parts(parts, empty_body())
     }
 
     #[inline]
@@ -532,7 +603,6 @@ impl ProxyServer {
         &self,
         headers: &mut http::HeaderMap,
         entry: &WorktreeEntry,
-        req_path: &str,
         is_https: bool,
         incoming_hops: u8,
     ) {
@@ -594,27 +664,13 @@ impl ProxyServer {
         headers.insert(HDR_X_WT_PUBLIC_ORIGIN.clone(), active_public_hv.clone());
         let next_hops = (incoming_hops + 1).min(MAX_PROXY_HOPS) as usize;
         headers.insert(HDR_X_WT_HOPS.clone(), HV_HOPS[next_hops].clone());
-
-        // Per-worktree immutable jar view — ZERO global CookieGraph lock contention,
-        // single BytesMut -> HeaderValue allocation!
-        if let Some(jar_view) = entry.load_jar_view() {
-            let browser_cookie = headers.get(COOKIE).and_then(|v| v.to_str().ok());
-            match jar_view.merge_cookie_header_hv(req_path, browser_cookie) {
-                Some(hv) => {
-                    headers.insert(COOKIE, hv);
-                }
-                None => {
-                    headers.remove(COOKIE);
-                }
-            }
-        }
     }
 
     async fn rewrite_response_headers(
         &self,
         parts: &mut http::response::Parts,
         entry: &WorktreeEntry,
-        is_oauth_callback: bool,
+        browser: BrowserCookies,
         is_https: bool,
     ) {
         let active_public_str = if is_https {
@@ -656,7 +712,6 @@ impl ProxyServer {
                         entry.virtual_port,
                         entry.real_port,
                         active_public_str,
-                        is_oauth_callback,
                     );
                     if let Some(new_loc) = rewritten {
                         if let Ok(hv) = HeaderValue::from_str(&new_loc) {
@@ -680,67 +735,53 @@ impl ProxyServer {
             }
         }
 
-        // 3. Fast path: if response has NO Set-Cookie AND this worktree has NO dirty synced cookies,
-        // skip CookieGraph locking completely! (99.9% of steady-state logged-in responses.)
-        let has_set_cookie = parts.headers.contains_key(SET_COOKIE);
-        let has_dirty = !is_oauth_callback && entry.has_dirty_cookies.load(Ordering::Acquire);
-        if !has_set_cookie && !has_dirty {
+        // A dirty cookie for a different profile must not force a global write lock.
+        if !parts.headers.contains_key(SET_COOKIE) && !browser.dirty {
             return;
         }
 
-        let raw_set_cookies: Vec<String> = if has_set_cookie {
-            parts
-                .headers
-                .get_all(SET_COOKIE)
-                .iter()
-                .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-
+        let id = browser.id.unwrap_or_else(|| {
+            let mut bytes = [0; 16];
+            getrandom::fill(&mut bytes).expect("browser cookie randomness");
+            u128::from_ne_bytes(bytes)
+        });
         let mut graph = self.state.cookie_graph.write().await;
-        let mut sanitized_out: Vec<String> = Vec::with_capacity(raw_set_cookies.len());
-        let mut emitted_names: HashSet<String> = HashSet::with_capacity(raw_set_cookies.len());
-        let mut affected: HashSet<String> = HashSet::new();
-
-        for raw in &raw_set_cookies {
-            if let Some(name) = raw.split('=').next().map(|s| s.trim().to_string()) {
-                emitted_names.insert(name);
-            }
-            if let Some((sanitized, mut names)) =
-                graph.ingest_set_cookie_with_affected(&entry.name, raw, is_oauth_callback)
+        let mut outgoing = Vec::new();
+        let mut emitted = HashSet::new();
+        let mut affected = HashSet::new();
+        for value in parts.headers.get_all(SET_COOKIE) {
+            let Ok(raw) = value.to_str() else { continue };
+            if let Some((sanitized, names)) =
+                graph.ingest_set_cookie_with_affected(&entry.name, id, raw)
             {
-                sanitized_out.push(sanitized);
-                for n in names.drain(..) {
-                    affected.insert(n);
-                }
+                emitted.insert(sanitized.split_once('=').unwrap().0.to_string());
+                outgoing.push(sanitized);
+                affected.extend(names);
             }
         }
-
-        if !is_oauth_callback {
-            let dirty = graph.drain_dirty_set_cookies(&entry.name, &emitted_names);
-            if !dirty.is_empty() || has_dirty {
-                affected.insert(entry.name.clone());
-                sanitized_out.extend(dirty);
-            }
+        parts.headers.remove(SET_COOKIE);
+        if browser.dirty {
+            outgoing.extend(graph.drain_dirty_set_cookies(&entry.name, id, &emitted));
+            affected.insert(entry.name.clone());
         }
-
-        let affected_vec: Vec<String> = affected.into_iter().collect();
         self.state
-            .refresh_jar_views_with_graph(&graph, &affected_vec);
+            .refresh_jar_views_with_graph(&graph, id, &affected);
         drop(graph);
 
-        if has_set_cookie {
+        if !emitted.is_empty() {
             self.state.mark_persist_dirty();
-        }
-
-        if !raw_set_cookies.is_empty() || !sanitized_out.is_empty() {
-            parts.headers.remove(SET_COOKIE);
-            for sc in sanitized_out {
-                if let Ok(hv) = HeaderValue::from_str(&sc) {
-                    parts.headers.append(SET_COOKIE, hv);
+            if browser.id.is_none() {
+                let mut marker =
+                    format!("{BROWSER_COOKIE}={id:032x}; Path=/; HttpOnly; SameSite=Lax");
+                if browser.canonical {
+                    marker.push_str(&format!("; Domain={}.{}", entry.repo, self.state.tld));
                 }
+                outgoing.push(marker);
+            }
+        }
+        for sc in outgoing {
+            if let Ok(hv) = HeaderValue::from_str(&sc) {
+                parts.headers.append(SET_COOKIE, hv);
             }
         }
     }
@@ -951,12 +992,7 @@ fn rewrite_location(
     virtual_port: u16,
     real_port: u16,
     public_origin: &str,
-    force_absolute_on_relative: bool,
 ) -> Option<String> {
-    if force_absolute_on_relative && loc.starts_with('/') && !loc.starts_with("//") {
-        return Some(format!("{public_origin}{loc}"));
-    }
-
     if let Some(rest) = strip_origin_prefix(loc, virtual_origin) {
         return Some(format!("{public_origin}{rest}"));
     }

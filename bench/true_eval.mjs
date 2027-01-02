@@ -39,7 +39,7 @@ function httpGet(agent, port, hostHeader, reqPath, extraHeaders = {}) {
           if (res.statusCode !== 200) {
             reject(new Error(`status=${res.statusCode} body=${body.slice(0, 120)}`));
           } else {
-            resolve({ dtMs, body });
+            resolve({ dtMs, body, setCookies: res.headers["set-cookie"] });
           }
         });
       }
@@ -74,7 +74,7 @@ async function main() {
   const CONC_REQS_PER_WORKER = 250; // 8,000 concurrent requests total
 
   // Realistic browser Cookie header (10 cookies like Anara/Better-Auth/PostHog/Stripe)
-  const BROWSER_COOKIE = [
+  let BROWSER_COOKIE = [
     "ph_phc_abc123_posthog=%7B%22distinct_id%22%3A%22u_12345%22%7D",
     "_ga=GA1.1.987654321.1700000000",
     "_ga_XYZ=GS1.1.1700000000.1.1.1700000100.0.0.0",
@@ -155,9 +155,12 @@ async function main() {
 
     const setupAgent = new http.Agent({ keepAlive: true, maxSockets: 8 });
     // Seed 3 authoritative cookies via wt-46 (propagated to wt-47, wt-48, wt-49!)
-    await httpGet(setupAgent, proxyPort, liveWts[0].host, "/set-cookie?name=better-auth.session_token&value=live_sess_v1");
-    await httpGet(setupAgent, proxyPort, liveWts[0].host, "/set-cookie?name=session&value=host_sess_v1&host_prefix=1");
-    await httpGet(setupAgent, proxyPort, liveWts[0].host, "/set-cookie?name=better-auth.session_data&value=payload_abc123");
+    const login = await httpGet(setupAgent, proxyPort, liveWts[0].host, "/set-cookie?name=better-auth.session_token&value=live_sess_v1");
+    const marker = login.setCookies?.find((s) => s.startsWith("wt_host_browser="))?.split(";")[0];
+    if (marker) BROWSER_COOKIE += `; ${marker}`;
+    const profile = marker ? { Cookie: marker } : {};
+    await httpGet(setupAgent, proxyPort, liveWts[0].host, "/set-cookie?name=session&value=host_sess_v1&host_prefix=1", profile);
+    await httpGet(setupAgent, proxyPort, liveWts[0].host, "/set-cookie?name=better-auth.session_data&value=payload_abc123", profile);
     // Drain initial dirty Set-Cookie on each live worktree so benchmark measures steady-state logged-in traffic
     for (const w of liveWts) {
       const check = await httpGet(setupAgent, proxyPort, w.host, "/inspect-headers", {

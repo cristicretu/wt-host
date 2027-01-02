@@ -871,7 +871,7 @@ mod tests {
         {
             let mut g = state.cookie_graph.write().await;
             g.add_link("wt-a".into(), "wt-b".into(), true, Some(false), CookieFilter::default());
-            g.ingest_set_cookie("wt-a", "session=\"quoted\\val\"; Path=/; HttpOnly", false);
+            g.ingest_set_cookie("wt-a", 1, "session=\"quoted\\val\"; Path=/; HttpOnly");
         }
 
         let owned = serde_json::to_vec(&state.status_snapshot().await).unwrap();

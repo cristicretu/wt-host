@@ -18,6 +18,7 @@ struct TestHarness {
     proxy_port: u16,
     control_port: u16,
     client: reqwest::Client,
+    marker: std::sync::OnceLock<String>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -65,6 +66,7 @@ impl TestHarness {
             proxy_port,
             control_port,
             client,
+            marker: Default::default(),
             tasks: vec![reaper, p_task, c_task],
         }
     }
@@ -79,12 +81,7 @@ impl TestHarness {
     }
 
     async fn get_host(&self, host: &str, path: &str) -> reqwest::Response {
-        self.client
-            .get(format!("http://127.0.0.1:{}{}", self.proxy_port, path))
-            .header("Host", format!("{}:{}", host, self.proxy_port))
-            .send()
-            .await
-            .expect("http get")
+        self.get_host_with_headers(host, path, &[]).await
     }
 
     async fn get_host_with_headers(
@@ -100,7 +97,17 @@ impl TestHarness {
         for (k, v) in headers {
             req = req.header(*k, *v);
         }
-        req.send().await.expect("http get with headers")
+        // Model one profile. App cookies are supplied explicitly for stale-cookie tests.
+        if host.ends_with(".anara.localhost") {
+            if let Some(marker) = self.marker.get() {
+                req = req.header("Cookie", marker);
+            }
+        }
+        let response = req.send().await.expect("http get with headers");
+        if let Some(marker) = browser_cookie(&response) {
+            self.marker.set(marker).expect("unexpected profile change");
+        }
+        response
     }
 
     async fn shutdown(self) {
@@ -109,6 +116,163 @@ impl TestHarness {
             t.abort();
         }
     }
+}
+
+fn browser_cookie(response: &reqwest::Response) -> Option<String> {
+    response
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .find_map(|value| {
+            let header = value.to_str().unwrap();
+            if !header.starts_with("wt_host_browser=") {
+                return None;
+            }
+            assert!(header.contains("HttpOnly") && header.contains("Domain=anara.localhost"));
+            Some(header.split(';').next().unwrap().to_string())
+        })
+}
+
+#[tokio::test]
+async fn separate_browsers_on_one_worktree() {
+    let h = TestHarness::start().await;
+    h.state
+        .register_worktree(RegisterWorktreeRequest {
+            name: "shared".into(),
+            repo: Some("anara".into()),
+            cwd: None,
+            command: vec!["node".into(), TestHarness::script_path("node_server.mjs")],
+            virtual_port: 3000,
+            extra_virtual_ports: vec![],
+            real_port: None,
+            port_map: vec![],
+            idle_timeout_secs: 0,
+            spoof_localhost: Some(true),
+            env: HashMap::new(),
+            start_now: true,
+        })
+        .await
+        .unwrap();
+
+    let a = reqwest::Client::new();
+    let b = reqwest::Client::new();
+    let get = |client: &reqwest::Client, path: &str| {
+        client
+            .get(format!("http://127.0.0.1:{}{path}", h.proxy_port))
+            .header("Host", "shared.anara.localhost")
+    };
+    let login_a = get(&a, "/set-cookie?name=session&value=alice")
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        login_a.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .contains("HttpOnly")
+    );
+    let fresh: serde_json::Value = get(&b, "/inspect-headers")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        fresh["cookies"]["session"].is_null(),
+        "fresh browser saw {fresh}"
+    );
+
+    let id_a = browser_cookie(&login_a).unwrap();
+    let login_b = get(&b, "/set-cookie?name=session&value=bob")
+        .send()
+        .await
+        .unwrap();
+    let id_b = browser_cookie(&login_b).unwrap();
+    assert_ne!(id_a, id_b);
+    get(&b, "/set-cookie?name=session&value=carol")
+        .header("Cookie", &id_b)
+        .send()
+        .await
+        .unwrap();
+    for (client, id, expected) in [(&a, &id_a, "alice"), (&b, &id_b, "carol")] {
+        let data: serde_json::Value = get(client, "/inspect-headers")
+            .header("Cookie", format!("{id}; session=stale"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(data["cookies"]["session"], expected);
+        assert!(data["cookies"]["wt_host_browser"].is_null());
+
+        let mut ws = TcpStream::connect(("127.0.0.1", h.proxy_port))
+            .await
+            .unwrap();
+        let request = format!(
+            "GET /hmr HTTP/1.1\r\nHost: shared.anara.localhost\r\n\
+             Upgrade: websocket\r\nConnection: Upgrade\r\nCookie: {id}; session=stale\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        ws.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        while !response.ends_with(b"\r\n\r\n") {
+            response.push(ws.read_u8().await.unwrap());
+        }
+        let headers = String::from_utf8(response).unwrap().to_lowercase();
+        assert!(headers.starts_with("http/1.1 101"));
+        assert!(
+            headers.contains(&format!("x-test-session: {expected}\r\n")),
+            "{headers}"
+        );
+    }
+    let ambiguous: serde_json::Value = get(&b, "/inspect-headers")
+        .header("Cookie", format!("{id_a}; {id_b}; theme=dark"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ambiguous["raw_cookie"], "theme=dark");
+
+    let spoof = get(&b, "/set-cookie?name=wt_host_browser&value=fake")
+        .header("Cookie", &id_b)
+        .send()
+        .await
+        .unwrap();
+    assert!(spoof.headers().get("set-cookie").is_none());
+    let logout = get(&b, "/logout")
+        .header("Cookie", &id_b)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        logout.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+    let signed_out: serde_json::Value = get(&b, "/inspect-headers")
+        .header("Cookie", format!("{id_b}; session=carol"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(signed_out["cookies"]["session"].is_null());
+    let still_a: serde_json::Value = get(&a, "/inspect-headers")
+        .header("Cookie", &id_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(still_a["cookies"]["session"], "alice");
+    h.shutdown().await;
 }
 
 /// Proof Gate 1:
@@ -321,44 +485,34 @@ async fn proof_gate_1_six_parallel_port_3000_node_and_bun_plus_oauth_and_ws() {
     assert_eq!(start_b.status(), 302);
 
     // Simulated Google redirects browser to BARE localhost (zero cookies sent by browser to bare localhost!)
-    let cb_a = h
-        .get_host(
-            "localhost",
-            "/api/better-auth/callback/google?code=g_a&state=st_alpha",
-        )
-        .await;
-    assert_eq!(cb_a.status(), 302);
-    assert_eq!(
-        cb_a.headers().get("location").unwrap().to_str().unwrap(),
-        format!("http://node-a.anara.localhost:{}/dashboard?authed=node-a", h.proxy_port)
-    );
+    for (wt, code, state) in [("node-a", "g_a", "st_alpha"), ("node-b", "g_b", "st_beta")] {
+        let path = format!("/api/better-auth/callback/google?code={code}&state={state}");
+        let bare = h.get_host("localhost", &path).await;
+        assert_eq!(bare.status(), 307);
+        assert!(bare.headers().get("set-cookie").is_none());
+        let host = format!("{wt}.anara.localhost");
+        assert_eq!(
+            bare.headers()["location"],
+            format!("http://{host}:{}{path}", h.proxy_port)
+        );
 
-    let cb_b = h
-        .get_host(
-            "localhost",
-            "/api/better-auth/callback/google?code=g_b&state=st_beta",
-        )
-        .await;
-    assert_eq!(cb_b.status(), 302);
-    assert_eq!(
-        cb_b.headers().get("location").unwrap().to_str().unwrap(),
-        format!("http://node-b.anara.localhost:{}/dashboard?authed=node-b", h.proxy_port)
-    );
+        let callback = h.get_host(&host, &path).await;
+        assert_eq!(callback.status(), 302);
+        assert_eq!(
+            callback.headers()["location"],
+            format!("/dashboard?authed={wt}")
+        );
+        let session = format!("better-auth.session_token=oauth_sess_{wt}_{state}");
+        assert!(
+            callback
+                .headers()
+                .get_all("set-cookie")
+                .iter()
+                .any(|v| v.to_str().unwrap().contains(&session))
+        );
+    }
 
-    // Browser lands on node-a.anara.localhost/dashboard -> receives session cookie automatically!
     let dash_a_resp = h.get_host("node-a.anara.localhost", "/dashboard").await;
-    let dash_a_set_cookies: Vec<String> = dash_a_resp
-        .headers()
-        .get_all("set-cookie")
-        .iter()
-        .map(|v| v.to_str().unwrap().to_string())
-        .collect();
-    assert!(
-        dash_a_set_cookies
-            .iter()
-            .any(|s| s.contains("better-auth.session_token=oauth_sess_node-a_st_alpha")),
-        "browser on node-a must receive Set-Cookie on redirect landing: {dash_a_set_cookies:?}"
-    );
     let dash_a: serde_json::Value = dash_a_resp.json().await.unwrap();
     assert_eq!(dash_a["session"], "oauth_sess_node-a_st_alpha");
 
@@ -1043,6 +1197,7 @@ async fn proof_gate_5_https_http2_dynamic_sni() {
     assert_eq!(sc.status(), 200);
     let b_resp: serde_json::Value = https_client
         .get(format!("https://tls-b.anara.localhost:{https_port}/inspect-headers"))
+        .header("Cookie", browser_cookie(&sc).unwrap())
         .send()
         .await
         .unwrap()
@@ -1133,7 +1288,7 @@ async fn proof_gate_6_persistence_across_daemon_restart() {
         .send()
         .await
         .unwrap();
-    client
+    let login = client
         .get(format!(
             "http://127.0.0.1:{proxy_port}/set-cookie?name=better-auth.session_token&value=survived_restart"
         ))
@@ -1158,10 +1313,24 @@ async fn proof_gate_6_persistence_across_daemon_restart() {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 
-    // Hitting p-b wakes the restored lazy worktree AND already has p-a's persisted session cookie!
+    // A fresh profile cannot claim persisted cookies or drain the owner's pending update.
+    let fresh = client
+        .get(format!("http://127.0.0.1:{proxy_port}/inspect-headers"))
+        .header("Host", format!("p-b.anara.localhost:{proxy_port}"))
+        .send()
+        .await
+        .unwrap();
+    assert!(fresh.headers().get("set-cookie").is_none());
+    assert!(
+        fresh.json::<serde_json::Value>().await.unwrap()["cookies"]["better-auth.session_token"]
+            .is_null()
+    );
+
+    // The original profile still has p-a's persisted session cookie on p-b.
     let b_after: serde_json::Value = client
         .get(format!("http://127.0.0.1:{proxy_port}/inspect-headers"))
         .header("Host", format!("p-b.anara.localhost:{proxy_port}"))
+        .header("Cookie", browser_cookie(&login).unwrap())
         .send()
         .await
         .unwrap()

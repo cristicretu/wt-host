@@ -69,17 +69,23 @@ wt-host open --https
    - Listens on `127.0.0.1:3000` + `[::1]:3000` (HTTP) and optionally `:3443` (HTTPS with ALPN `h2` + dynamic SNI leaf certs signed by `~/.wt-host/certs/ca-cert.pem`).
    - Routes `<branch>.<repo>.localhost` (RFC 6761 native browser resolution, zero `/etc/hosts` edits) — or any custom `--tld` (e.g. `--tld local.company.dev` for Sign in with Apple) — to each worktree's private IPv4 or IPv6 loopback port.
    - Aligns `Host`, `Origin`, `Referer`, `X-Forwarded-Host`, and `X-Forwarded-Proto`, prevents self-proxy loops (`X-WT-Host-Hops` -> `508 Loop Detected`), rewrites `Location` and `Access-Control-Allow-Origin`, renders an interactive dark/light route directory with search and path/query carry-over on unknown hosts, and proxies WebSocket upgrades (`ws://` / `wss://` HMR) bidirectionally.
-   - **OAuth callback router:** Captures outbound 3xx redirects whose `redirect_uri` targets `http://localhost:3000/...` (Better Auth `/api/better-auth/callback/*`, NextAuth `/api/auth/callback/*`, etc.), routes the bare `localhost:3000` callback back to the initiating worktree with its server-side state cookie injected, syncs the resulting session cookies, and redirects back to `<branch>.<repo>.localhost`.
+   - **OAuth callback router:** Captures outbound 3xx redirects whose `redirect_uri` targets `http://localhost:3000/...` (Better Auth `/api/better-auth/callback/*`, NextAuth `/api/auth/callback/*`, etc.), returns a `307` from bare `localhost:3000` to the initiating worktree with the callback path and query intact, then proxies the callback with that browser’s cookies.
 
 3. **Authoritative Cookie-Sharing Graph (`src/cookie_graph.rs`)**
    - Strips `Domain=` from backend `Set-Cookie` headers so browser cookies stay strictly host-only (`__Host-` compliant, zero accidental subdomain bleed).
-   - Maintains per-worktree jars with monotonic Lamport versioning, propagates writes and `Max-Age=0` deletions across configured graph edges, merges jars into upstream `Cookie` headers, and emits `Set-Cookie` headers to keep browser DevTools and `document.cookie` synchronized.
+   - Maintains a separate jar for each browser profile and worktree with monotonic Lamport versioning, propagates writes and `Max-Age=0` deletions across configured graph edges, merges jars into upstream `Cookie` headers, and emits `Set-Cookie` headers to keep browser DevTools and `document.cookie` synchronized.
    - Persists graph rules, live session jars, and managed worktrees to `~/.wt-host/state.json` (mode `0600`) across daemon restarts.
 
 4. **Lazy Wake & Auto-Sleep (`src/state.rs`)**
    - Managed worktrees start sleeping (`0` RAM/CPU), wake once under a single-flight lock while holding incoming HTTP/WS requests until the port accepts connections, and terminate their process group (`killpg`) after `idle_timeout_secs`.
 
 ## Cookie-Sharing Graph
+
+Each browser profile can sign in as a different user on the same worktree. Links and groups share updates and logouts **within one profile**. Use the full `<branch>.<repo>.<tld>` URLs under the same repo domain for sharing. Short aliases and bare localhost use host-only profiles.
+
+When the backend sets a cookie, the proxy also issues a random `wt_host_browser` HttpOnly session cookie scoped to `<repo>.<tld>`. Only the proxy uses it. Application cookies remain host-only. Scripted clients must retain the proxy cookie to use the graph. A request without it only sends its own cookies upstream.
+
+Daemon restarts preserve jars for browsers that still have their profile cookie. On upgrade, wt-host keeps graph rules and managed worktrees but ignores old jars with no browser owner. You may need to sign in again.
 
 Configure statically in `wt-host.toml` or mutate live via CLI, HTTP control API, or MCP:
 
