@@ -179,6 +179,7 @@ server.on("upgrade", (req, socket) => {
     "HTTP/1.1 101 Switching Protocols\r\n" +
       "Upgrade: websocket\r\n" +
       "Connection: Upgrade\r\n" +
+      `X-Test-Session: ${parseCookies(req.headers.cookie).session || "none"}\r\n` +
       `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
   );
 

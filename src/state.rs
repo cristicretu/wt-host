@@ -1,6 +1,7 @@
 use crate::config::{normalize_tld, WtHostConfig};
 use crate::cookie_graph::{
-    BorrowedCookieGraphSnapshot, CookieFilter, CookieGraph, CookieGraphSnapshot, WorktreeJarView,
+    BorrowedCookieGraphSnapshot, BrowserId, CookieFilter, CookieGraph, CookieGraphSnapshot,
+    WorktreeJarView,
 };
 use crate::oauth::{OAuthRouter, PendingOAuthSummary};
 use crate::persist::{
@@ -215,10 +216,9 @@ pub struct WorktreeEntry {
     pub worktree_name_hv: HeaderValue,
     pub upstream_authority: Authority,
 
-    // Lock-free hot-path runtime state
+    // Hot-path runtime state
     status: AtomicU8,
-    pub jar_view: StdRwLock<Option<Arc<WorktreeJarView>>>,
-    pub has_dirty_cookies: AtomicBool,
+    jar_views: StdRwLock<HashMap<BrowserId, Arc<WorktreeJarView>>>,
 
     pub child: Mutex<Option<Child>>,
     pub pid: AtomicU64,
@@ -258,16 +258,8 @@ impl WorktreeEntry {
     }
 
     #[inline]
-    pub fn load_jar_view(&self) -> Option<Arc<WorktreeJarView>> {
-        self.jar_view.read().ok().and_then(|g| g.clone())
-    }
-
-    pub fn store_jar_view(&self, view: Option<WorktreeJarView>) {
-        let dirty = view.as_ref().map(|v| v.has_dirty).unwrap_or(false);
-        self.has_dirty_cookies.store(dirty, Ordering::Release);
-        if let Ok(mut guard) = self.jar_view.write() {
-            *guard = view.map(Arc::new);
-        }
+    pub fn load_jar_view(&self, browser: BrowserId) -> Option<Arc<WorktreeJarView>> {
+        self.jar_views.read().ok()?.get(&browser).cloned()
     }
 
     pub async fn push_log(&self, line: String) {
@@ -521,10 +513,10 @@ impl DaemonState {
             *self.default_worktree.write().await = persisted.default_worktree;
         }
 
-        let affected = {
-            let mut graph = self.cookie_graph.write().await;
-            graph.import_persisted(persisted.cookies)
-        };
+        self.cookie_graph
+            .write()
+            .await
+            .import_persisted(persisted.cookies);
 
         for wt in persisted.worktrees {
             if wt.command.is_empty() {
@@ -546,11 +538,6 @@ impl DaemonState {
                     start_now: false,
                 })
                 .await;
-        }
-
-        if !affected.is_empty() {
-            let graph = self.cookie_graph.read().await;
-            self.refresh_jar_views_with_graph(&graph, &affected);
         }
 
         // Clear dirty flag set during restore so we don't immediately rewrite identical state.
@@ -593,7 +580,7 @@ impl DaemonState {
             .collect();
 
         let snapshot = PersistedState {
-            version: 1,
+            version: 2,
             default_worktree,
             cookies,
             worktrees,
@@ -624,16 +611,27 @@ impl DaemonState {
         }
     }
 
-    /// Refresh the lock-free per-worktree `WorktreeJarView` cache for specific worktree names
+    /// Refresh one browser in the per-worktree `WorktreeJarView` cache for specific worktree names
     /// while holding a reference to `CookieGraph`.
-    pub fn refresh_jar_views_with_graph(&self, graph: &CookieGraph, names: &[String]) {
+    pub fn refresh_jar_views_with_graph(
+        &self,
+        graph: &CookieGraph,
+        browser: BrowserId,
+        names: &HashSet<String>,
+    ) {
         let table = match self.routes.read() {
             Ok(g) => Arc::clone(&g),
             Err(_) => return,
         };
         for name in names {
             if let Some(entry) = table.by_name.get(name) {
-                entry.store_jar_view(graph.build_jar_view(name));
+                if let Some(view) = graph.build_jar_view(name, browser) {
+                    entry
+                        .jar_views
+                        .write()
+                        .unwrap()
+                        .insert(browser, Arc::new(view));
+                }
             }
         }
     }
@@ -642,7 +640,9 @@ impl DaemonState {
         let key = normalize_worktree_name(worktree);
         let mut graph = self.cookie_graph.write().await;
         graph.clear_jar(&key);
-        self.refresh_jar_views_with_graph(&graph, &[key]);
+        if let Some(entry) = self.routes.read().unwrap().by_name.get(&key) {
+            entry.jar_views.write().unwrap().clear();
+        }
         self.mark_persist_dirty();
     }
 
@@ -754,11 +754,10 @@ impl DaemonState {
             .parse()
             .map_err(|e| format!("invalid upstream authority: {e}"))?;
 
-        let initial_jar_view = {
-            let g = self.cookie_graph.read().await;
-            g.build_jar_view(&name)
-        };
-        let initial_dirty = initial_jar_view.as_ref().map(|v| v.has_dirty).unwrap_or(false);
+        // Publish the route before allowing graph updates so a concurrent peer write
+        // cannot fall between taking the initial snapshot and installing the entry.
+        let graph = self.cookie_graph.read().await;
+        let jar_views = graph.jar_views(&name);
 
         let is_managed = !req.command.is_empty();
         let entry = Arc::new(WorktreeEntry {
@@ -784,8 +783,7 @@ impl DaemonState {
             worktree_name_hv,
             upstream_authority,
             status: AtomicU8::new(initial_status as u8),
-            jar_view: StdRwLock::new(initial_jar_view.map(Arc::new)),
-            has_dirty_cookies: AtomicBool::new(initial_dirty),
+            jar_views: StdRwLock::new(jar_views),
             child: Mutex::new(None),
             pid: AtomicU64::new(0),
             wake_lock: Mutex::new(()),
@@ -801,6 +799,7 @@ impl DaemonState {
             wts.insert(name.clone(), Arc::clone(&entry));
             self.rebuild_route_table(&wts);
         }
+        drop(graph);
         if is_managed {
             self.mark_persist_dirty();
         }
